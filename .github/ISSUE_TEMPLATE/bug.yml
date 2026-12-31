@@ -1,0 +1,29 @@
+name: Something went wrong
+description: Backflow failed, or showed something that isn't true
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include the command you ran and what it printed.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code that shows it
+      description: A small example or a link to a public project. Remove anything private.
+  - type: textarea
+    id: log
+    attributes:
+      label: settling.log
+      description: Only if Backflow couldn't add its probes. It's in the project's folder in ~/.cache/backflow.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: Backflow 0.1.0, Blood 0.0.28, macOS 15
+    validations:
+      required: true

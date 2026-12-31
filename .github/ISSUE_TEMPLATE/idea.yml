@@ -1,0 +1,14 @@
+name: Idea
+description: Something Backflow should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: bug
+    attributes:
+      label: What were you trying to find out about your program?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would have helped?
