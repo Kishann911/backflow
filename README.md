@@ -29,8 +29,11 @@ your code.
 
 | | Good for | What you need |
 | --- | --- | --- |
-| **[Online](https://backflow-blood.vercel.app/play)** | Trying it out, or checking a small piece of code | Only a browser |
+| **[Online](https://backflow-blood.vercel.app/play)** | Writing and testing a small Blood program, or trying Backflow | Only a browser |
 | **On your computer** | Your own projects | macOS or Linux, and a terminal |
+
+Online, press **Run** to see what your code prints and which tests pass. Press **Rewind** to step back through it and see where
+a value came from. The online version takes one file of up to 20,000 characters, and its programs can't use the internet.
 
 ## Install
 
