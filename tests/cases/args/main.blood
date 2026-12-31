@@ -1,0 +1,13 @@
+/// Takes arguments, prints with `dbg`, holds a secret, and exits with 3.
+namespace args
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    let api_key = "sk-very-secret"
+    let n = a.len()
+    let _ = dbg("mine $n")
+    let sum: i64 = 0
+    for x in [1i64, 2, 3] { sum += x }
+    std.sys.Stdio.eprintln("args: $n, ${api_key.len()}")
+    3
+}
