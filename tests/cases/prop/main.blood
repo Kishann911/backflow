@@ -1,0 +1,22 @@
+/// A binary search with a wrong bound, found by a seeded test.
+namespace prop
+
+fn mid(lo: u64, hi: u64) -> u64 { (lo + hi) / 2 }
+fn search(xs: [u64], want: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let m = mid(lo, hi)
+        if xs[m] == want { return .Some(m) }
+        if xs[m] < want { lo = m + 1 } else { hi = m - 1 }
+    }
+    .None
+}
+pub fn main() {}
+test "search finds what is there" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(12) + 1
+    let xs: Vec<u64> = []
+    for i in 0..n { xs.push(i * 3) }
+    let want = t.pick(n) * 3
+    assert search(xs, want) is .Some(_)
+}

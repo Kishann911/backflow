@@ -1,0 +1,1 @@
+Package { name: "prop", version: "0.1.0", entry: "prop.main" }
