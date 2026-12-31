@@ -1,0 +1,69 @@
+/// A small shop's day report, with a bug. The crash is in `average`, but that isn't where the mistake is.
+/// Try: backflow test
+namespace refund
+
+pub enum Status {
+    Paid { cents: u64 }
+    Refunded { reason: str }
+}
+
+pub struct Order {
+    pub id: u64
+    pub item: str
+    pub status: Status
+}
+
+pub struct Day {
+    pub count: u64
+    pub total: u64
+    pub last_refund: Option<str>
+}
+
+fn paid(id: u64, item: str, cents: u64) -> Order {
+    Order { id, item: item.clone(), status: .Paid { cents } }
+}
+
+fn add(mut day: Day, order: Order) {
+    match order.status {
+        .Paid { cents } => {
+            day.count += 1
+            day.total += cents
+        },
+        .Refunded { reason } => {
+            day.count -= 1
+            day.last_refund = .Some(reason.clone())
+        },
+    }
+}
+
+fn close(orders: Vec<Order>) -> Day {
+    let day = Day { count: 0, total: 0, last_refund: .None }
+    for order in orders { add(mut day, order) }
+    day
+}
+
+fn average(day: Day) -> u64 {
+    day.total / day.count
+}
+
+fn report(orders: Vec<Order>) -> str {
+    let day = close(orders)
+    let each = average(day)
+    "${day.count} orders, $each cents each"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let orders: Vec<Order> = [paid(1, "mug", 1250), paid(2, "poster", 900)]
+    std.sys.Stdio.write_out("${report(orders)}\n")?
+}
+
+test "a day of paid orders" {
+    assert report([paid(1, "mug", 1250), paid(2, "poster", 950)]) == "2 orders, 1100 cents each"
+}
+
+test "a refunded order doesn't count" {
+    let orders: Vec<Order> = [paid(1, "mug", 1250), paid(2, "poster", 900)]
+    orders.push(Order { id: 3, item: "lamp", status: .Refunded { reason: "arrived broken" } })
+    orders.push(Order { id: 4, item: "mug", status: .Refunded { reason: "wrong colour" } })
+    assert report(orders) == "2 orders, 1075 cents each"
+}
