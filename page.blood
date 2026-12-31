@@ -1,0 +1,26 @@
+/// Writes a recording as one HTML file that needs nothing else.
+namespace backflow.page
+
+const SLOT: str = "__BACKFLOW_TRACE__"
+
+/// JSON that is safe inside a `<script>` element: nothing in it can close the element.
+priv fn inert(json: str) -> str { json.replace("<", "\\u003c") }
+
+pub fn html(t: backflow.record.Trace) -> str {
+    let page = backflow.viewer.PAGE
+    let at = (try page.find(SLOT)).ok() ?? page.len()
+    let out: str = page[0..at].clone()
+    out.push(inert(std.json.encode(t)))
+    if at < page.len() { out.push(page[(at + SLOT.len())..page.len()]) }
+    out
+}
+
+test "a recording can't close its script element" {
+    assert inert("{\"a\":\"</script>\"}") == "{\"a\":\"\\u003c/script>\"}"
+}
+
+test "the page has one slot for the recording" {
+    let first = (try backflow.viewer.PAGE.find(SLOT)).ok() ?? 0
+    assert first > 0
+    assert (try backflow.viewer.PAGE.find_from(SLOT, first + 1)).ok() is .None
+}

@@ -1,0 +1,240 @@
+/// Splits Blood source into tokens, with every bracket matched to its partner.
+///
+/// This is not a full parser. Backflow only needs to know where statements start and end, and the compiler checks
+/// everything it writes, so a wrong guess here costs one probe and never a wrong program.
+namespace backflow.lex
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Word, Num, Text, Char, Punct, Line }
+
+pub const NONE: u64 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: Kind
+    pub start: u64
+    pub end: u64
+    /// Counted from 1.
+    pub line: u64
+    /// The index of the matching bracket, or `NONE`.
+    pub mate: u64
+}
+
+pub fn is_word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn is_word(b: u8) -> bool { is_word_start(b) || is_digit(b) }
+
+priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn three(s: str, i: u64, c: u8) -> bool { at(s, i) == c && at(s, i + 1) == c && at(s, i + 2) == c }
+
+/// Past the `}` that closes an interpolation, given the index just after its `${`.
+priv fn skip_hole(s: str, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            i = skip_text(s, i)
+            continue
+        }
+        if b == '\'' {
+            i = skip_char(s, i)
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+/// Past the closing quote of the string that opens at `from`.
+pub fn skip_text(s: str, from: u64) -> u64 {
+    let block = three(s, from, '"')
+    let i = if block { from + 3 } else { from + 1 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '$' && at(s, i + 1) == '$' {
+            i += 2
+            continue
+        }
+        if b == '$' && at(s, i + 1) == '{' {
+            i = skip_hole(s, i + 2)
+            continue
+        }
+        if b == '"' {
+            if !block { return i + 1 }
+            if three(s, i, '"') { return i + 3 }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Past a raw string, where `from` is its first `#` or quote.
+priv fn skip_raw(s: str, from: u64) -> u64 {
+    let hashes: u64 = 0
+    while at(s, from + hashes) == '#' { hashes += 1 }
+    let i = from + hashes + 1
+    while i < s.len() {
+        if s.byte(i) == '"' {
+            let n: u64 = 0
+            while n < hashes && at(s, i + 1 + n) == '#' { n += 1 }
+            if n == hashes { return i + 1 + hashes }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn skip_char(s: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '\'' { return i + 1 }
+        if b == '\n' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// How many bytes the operator at `i` takes.
+priv fn punct_len(s: str, i: u64) -> u64 {
+    let a = at(s, i)
+    let b = at(s, i + 1)
+    if a == '.' && b == '.' { return if at(s, i + 2) == '=' { 3 } else { 2 } }
+    if a == '=' && (b == '=' || b == '>') { return 2 }
+    if a == '-' && b == '>' { return 2 }
+    if b == '=' && (a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '|' || a == '&' || a == '^') { return 2 }
+    if a == b && (a == '&' || a == '|' || a == '?') { return 2 }
+    1
+}
+
+pub fn tokens(s: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        let start = i
+        if b == '\n' {
+            out.push(Tok { kind: .Line, start, end: i + 1, line, mate: NONE })
+            line += 1
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '/' && at(s, i + 1) == '/' {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let kind: Kind = .Punct
+        if b == '"' {
+            kind = .Text
+            i = skip_text(s, i)
+        } else if b == '\'' {
+            kind = .Char
+            i = skip_char(s, i)
+        } else if b == 'r' && (at(s, i + 1) == '"' || (at(s, i + 1) == '#' && (at(s, i + 2) == '"' || at(s, i + 2) == '#'))) {
+            kind = .Text
+            i = skip_raw(s, i + 1)
+        } else if is_digit(b) {
+            kind = .Num
+            while is_word(at(s, i)) || (at(s, i) == '.' && is_digit(at(s, i + 1))) { i += 1 }
+        } else if is_word_start(b) {
+            kind = .Word
+            if b == 'r' && at(s, i + 1) == '#' { i += 2 }
+            while is_word(at(s, i)) { i += 1 }
+            // `b"..."`, `c"..."` and tagged strings are one token.
+            if at(s, i) == '"' {
+                kind = .Text
+                i = skip_text(s, i)
+            }
+        } else {
+            i += punct_len(s, i)
+        }
+        let me = out.len()
+        out.push(Tok { kind, start, end: i, line, mate: NONE })
+        if kind == .Text {
+            for k in start..i {
+                if s.byte(k) == '\n' { line += 1 }
+            }
+        }
+        if kind == .Punct {
+            if b == '(' || b == '[' || b == '{' { open.push(me) }
+            if b == ')' || b == ']' || b == '}' {
+                if (try open.pop()).ok() is .Some(o) {
+                    let partner = out[o]
+                    partner.mate = me
+                    out[o] = partner
+                    let mine = out[me]
+                    mine.mate = o
+                    out[me] = mine
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is(s: str, t: Tok, w: str) -> bool {
+    if t.end - t.start != w.len() { return false }
+    for i in 0..w.len() {
+        if s.byte(t.start + i) != w.byte(i) { return false }
+    }
+    true
+}
+
+pub fn text(s: str, t: Tok) -> str { s[t.start..t.end].clone() }
+
+test "strings with nested holes are one token" {
+    let s = r#"let a = "x ${b.f("}")} y" + 'c'"#
+    let t = tokens(s)
+    assert t.len() == 6
+    assert t[3].kind == .Text
+    assert t[5].kind == .Char
+}
+
+test "brackets find their partners" {
+    let t = tokens("f(a[1], {b})")
+    assert t[1].mate == t.len() - 1
+    assert t[3].mate == 5
+}
+
+test "comments are dropped and lines are counted" {
+    let t = tokens("a // b { \nc")
+    assert t.len() == 3
+    assert t[2].line == 2
+}
+
+test "raw strings ignore quotes and braces" {
+    let t = tokens(r##"x r#"a " { "# y"##)
+    assert t.len() == 3
+    assert t[1].kind == .Text
+}
+
+test "ranges and floats are told apart" {
+    let s = "0..3 1.5"
+    let t = tokens(s)
+    assert t.len() == 4
+    assert is(s, t[1], "..")
+    assert is(s, t[3], "1.5")
+}

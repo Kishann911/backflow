@@ -1,0 +1,112 @@
+/// The small file Backflow adds to its copy of each package. Probes call it, and it prints one line per event.
+namespace backflow.runtime
+
+/// Starts every line a probe prints.
+pub const MARK: str = "~bf~"
+
+pub const FILE: str = "backflow_rt.blood"
+
+const BODY: str = r##"
+// Written by Backflow into its own copy of this package. It is never part of your project.
+
+pub trait Reveal { fn reveal(x: Self) -> u64 }
+
+pub fn t<T: Reveal>(x: T) { let _ = x.reveal() }
+
+pub fn e(id: u64) { let _ = dbg("~bf~e$id") }
+
+pub fn x(id: u64) { let _ = dbg("~bf~x$id") }
+
+pub fn l(id: u64) { let _ = dbg("~bf~l$id") }
+
+pub fn o(id: u64) { let _ = dbg("~bf~o$id") }
+
+pub fn raw(x: std.bytes.Bytes, mut s: str) { s.push("(${x.len()} bytes)") }
+
+const MOST: u64 = 2000
+
+/// One line, and not too long.
+priv fn clean(s: str) -> str {
+    let end = if s.len() > MOST { s.floor_char_boundary(MOST) } else { s.len() }
+    let cut: str = s[0..end].clone()
+    if cut.contains("\\") { cut = cut.replace("\\", "\\\\") }
+    if cut.contains("\n") { cut = cut.replace("\n", "\\n") }
+    if cut.contains("\r") { cut = cut.replace("\r", "\\r") }
+    if cut.contains("\x1b") { cut = cut.replace("\x1b", "\\x1b") }
+    if end < s.len() { cut.push(" ... ${s.len() - end} more bytes") }
+    cut
+}
+
+pub fn v<T: std.Show>(id: u64, x: T) {
+    let text = "$x"
+    let _ = dbg("~bf~v$id ${clean(text)}")
+}
+
+pub fn q(id: u64, x: str) {
+    let text = clean(x)
+    let _ = dbg("~bf~v$id \"$text\"")
+}
+
+pub fn s<T: std.Show>(id: u64, xs: [T]) {
+    let out = "["
+    let n: u64 = 0
+    for x in xs {
+        if n == 40 { break }
+        if n > 0 { out.push(", ") }
+        out.push("$x")
+        n += 1
+    }
+    if xs.len() > n { out.push(", ... ${xs.len() - n} more") }
+    out.push("]")
+    let _ = dbg("~bf~v$id ${clean(out)}")
+}
+
+pub fn w(id: u64, xs: [str]) {
+    let out = "["
+    let n: u64 = 0
+    for x in xs {
+        if n == 40 { break }
+        if n > 0 { out.push(", ") }
+        out.push("\"")
+        out.push(x)
+        out.push("\"")
+        n += 1
+    }
+    if xs.len() > n { out.push(", ... ${xs.len() - n} more") }
+    out.push("]")
+    let _ = dbg("~bf~v$id ${clean(out)}")
+}
+
+pub fn y(id: u64, x: std.bytes.Bytes) { b(id, x.view_of()) }
+
+pub fn b(id: u64, xs: [u8]) {
+    let n = if xs.len() > 400 { 400 } else { xs.len() }
+    let plain = true
+    for i in 0..n {
+        let c = xs[i]
+        if (c < 32 && c != 10 && c != 13 && c != 9) || c > 126 { plain = false }
+    }
+    let out = ""
+    if plain {
+        out.push("b\"")
+        for i in 0..n { out.push_byte(xs[i]) }
+        out.push("\"")
+    } else {
+        out.push("[")
+        for i in 0..n {
+            if i == 40 { break }
+            if i > 0 { out.push(" ") }
+            let c = xs[i]
+            let hi = c / 16
+            let lo = c % 16
+            out.push_byte(if hi < 10 { hi + 48 } else { hi + 87 })
+            out.push_byte(if lo < 10 { lo + 48 } else { lo + 87 })
+        }
+        out.push("]")
+    }
+    if xs.len() > n || (!plain && n > 40) { out.push(" ${xs.len()} bytes") }
+    let _ = dbg("~bf~v$id ${clean(out)}")
+}
+"##
+
+pub fn source(pkg: str) -> str { "namespace $pkg.backflow_rt\n$BODY" }

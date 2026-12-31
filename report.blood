@@ -1,0 +1,310 @@
+/// Reads a recording at any point, and explains it in a terminal or as JSON.
+namespace backflow.report
+
+const NONE: u64 = 0xFFFF_FFFF
+
+pub struct Var {
+    pub name: str
+    pub ty: str
+    pub text: str
+    /// The step during which it got this value, or 0 before the first step.
+    pub step: u64
+    pub file: u64
+    pub line: u64
+    pub look: str
+}
+
+pub struct Frame {
+    pub fun: u64
+    pub file: u64
+    /// The line it has reached.
+    pub line: u64
+    pub vars: Vec<Var>
+}
+
+/// The program just before a step runs.
+pub struct State {
+    pub step: u64
+    pub total: u64
+    pub frames: Vec<Frame>
+}
+
+pub fn total(t: backflow.record.Trace) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.kinds.len() {
+        if t.kinds.byte(i) == 's' { n += 1 }
+    }
+    n
+}
+
+/// Replays the recording up to `step`. The last step is where the program ended.
+pub fn at(t: backflow.record.Trace, step: u64) -> State {
+    let s = State { step: 0, total: total(t), frames: [] }
+    let ended = step >= s.total
+    for i in 0..t.kinds.len() {
+        let k = t.kinds.byte(i)
+        if k == 'o' { continue }
+        let p = t.places[t.at[i]]
+        if k == 's' { s.step += 1 }
+        if k == 'x' && ended && s.step == s.total {
+            // A failure passed up by `?` leaves every call on its way out. It's the place it began that matters.
+            if t.outcome.kind == "failure" { return s }
+            // Otherwise leave the calls that had returned, but not the outermost one, so there's something to see.
+            if s.frames.len() == 1 { return s }
+        }
+        apply(t, mut s, i, p)
+        // The program as it was when this line was about to run.
+        if k == 's' && s.step == step && !ended { return s }
+    }
+    s
+}
+
+priv fn apply(t: backflow.record.Trace, mut s: State, i: u64, p: backflow.record.Place) {
+    match t.kinds.byte(i) {
+        'e' => s.frames.push(Frame { fun: p.fun, file: p.file, line: p.line, vars: [] }),
+        'x' => { let _ = (try s.frames.pop()).ok() },
+        's' => {
+            if s.frames.len() > 0 {
+                let top = s.frames.len() - 1
+                s.frames[top].line = p.line
+                s.frames[top].file = p.file
+            }
+        },
+        _ => {
+            if s.frames.len() == 0 || p.role != "value" { return }
+            let top = s.frames.len() - 1
+            let known = NONE
+            for k in 0..s.frames[top].vars.len() {
+                if s.frames[top].vars[k].name == p.name { known = k }
+            }
+            let v = Var { name: p.name.clone(), ty: p.ty.clone(), text: t.pool[t.says[i]].clone(), step: s.step, file: p.file, line: p.line, look: p.look.clone() }
+            if known == NONE { s.frames[top].vars.push(move v) } else { s.frames[top].vars[known] = move v }
+        },
+    }
+}
+
+pub fn source_line(t: backflow.record.Trace, file: u64, line: u64) -> str {
+    let n: u64 = 1
+    for l in t.files[file].text.lines() {
+        if n == line { return l.clone() }
+        n += 1
+    }
+    ""
+}
+
+/// Terminal colours, or nothing when the output isn't a terminal.
+@derive(Copy)
+pub struct Paint { pub on: bool }
+
+pub fn Paint.red(p: Paint, s: str) -> str { if p.on { "\x1b[31m$s\x1b[0m" } else { s.clone() } }
+
+pub fn Paint.blue(p: Paint, s: str) -> str { if p.on { "\x1b[34m$s\x1b[0m" } else { s.clone() } }
+
+pub fn Paint.dim(p: Paint, s: str) -> str { if p.on { "\x1b[2m$s\x1b[0m" } else { s.clone() } }
+
+pub fn Paint.bold(p: Paint, s: str) -> str { if p.on { "\x1b[1m$s\x1b[0m" } else { s.clone() } }
+
+priv fn short(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    "${s[0..s.floor_char_boundary(most)]}..."
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn shown(v: Var) -> str {
+    if v.look == "hidden" { return "(hidden: its name looks like a secret)" }
+    if v.look == "opaque" { return "(can't be printed)" }
+    v.text.clone()
+}
+
+priv fn place(t: backflow.record.Trace, file: u64, line: u64) -> str { "${t.files[file].path}:$line" }
+
+/// The lines around the current one, the values, and the calls that led there.
+pub fn state(t: backflow.record.Trace, s: State, paint: Paint) -> str {
+    let out = ""
+    if s.frames.len() == 0 { return "Nothing was running yet.\n" }
+    let top = s.frames.len() - 1
+    let f = s.frames[top]
+    out.push("  ${paint.bold(t.functions[f.fun].name)}  ${paint.dim("step ${s.step} of ${s.total}")}\n\n")
+    let first = if f.line > 3 { f.line - 3 } else { 1 }
+    for n in first..(f.line + 2) {
+        let text = source_line(t, f.file, n)
+        if text == "" && n > f.line { continue }
+        let mark = if n == f.line { paint.red(">") } else { " " }
+        let gutter = pad("$n", 5)
+        out.push("  $mark $gutter ${if n == f.line { text } else { paint.dim(text) }}\n")
+    }
+    if f.vars.len() > 0 { out.push("\n") }
+    let width: u64 = 4
+    for v in f.vars { width = std.num.max(width, std.num.min(v.name.len(), 24)) }
+    for v in f.vars {
+        let changed = v.step == s.step || v.step + 1 == s.step
+        let name = pad(v.name, width)
+        out.push("    ${if changed { paint.blue(name) } else { name }}  ${short(shown(v), 160)}${if v.ty.len() > 0 { paint.dim("  ${v.ty}") } else { "" }}\n")
+    }
+    if top > 0 {
+        out.push("\n  Called from\n")
+        let i = top
+        while i > 0 {
+            i -= 1
+            let c = s.frames[i]
+            out.push("    ${pad(place(t, c.file, c.line), 26)}  ${t.functions[c.fun].name}\n")
+        }
+    }
+    out
+}
+
+/// What a finished recording says first.
+pub fn summary(t: backflow.record.Trace, paint: Paint) -> str {
+    let o = t.outcome
+    let n = total(t)
+    let where_ = if o.line > 0 { " at ${o.path}:${o.line}" } else { "" }
+    let head: str = match o.kind {
+        "ok" => "Finished without a failure",
+        "timeout" => paint.red("Still running: ${o.title}"),
+        _ => "${paint.red(o.title)}$where_",
+    }
+    let out = "\n  $head\n\n"
+    out.push(state(t, at(t, n), paint))
+    out.push("\n  $n steps recorded${if t.trimmed > 0 { ", after dropping the first ${t.trimmed}" } else { "" }}.\n")
+    if t.mixed { out.push("  ${paint.red("Parts of this program ran at the same time")}, so some calls and values may be shown in the wrong function.\n") }
+    out.push("  ${paint.dim("backflow view")}        step through them, backwards or forwards\n")
+    out.push("  ${paint.dim("backflow why NAME")}    see how a value came to be\n")
+    out
+}
+
+pub fn why(t: backflow.record.Trace, x: backflow.trail.Index, name: str, hops: Vec<backflow.trail.Hop>, paint: Paint) -> str {
+    if hops.len() == 0 { return "\n  No variable called $name was recorded before that point.\n" }
+    let out = "\n  ${paint.bold(name)} is ${paint.blue(short(hops[0].text, 200))}\n\n"
+    let rows: Vec<(str, str, str, bool)> = []
+    let left: u64 = 0
+    for h in hops {
+        // The change itself comes next, so the call it happened in would only repeat it.
+        if h.kind == "during" { continue }
+        if rows.len() == 40 {
+            left += 1
+            continue
+        }
+        let d = backflow.trail.diff(h.was, h.text)
+        let what: str = if h.kind == "in" {
+            "passed in by ${last_part(t.functions[x.calls[h.call].fun].name)}"
+        } else if h.kind == "returned" {
+            "returned to ${last_part(t.functions[x.calls[h.call].fun].name)}"
+        } else if h.was == "" {
+            "${h.name} = ${short(h.text, 40)}"
+        } else {
+            "${if d.field == "" { h.name } else { d.field }}: ${short(d.was, 24)} -> ${short(d.now, 24)}"
+        }
+        rows.push((if h.step == 0 { "earlier" } else { "step ${h.step}" }, place(t, h.file, h.line), what, h.kind == "set"))
+    }
+    let widths: [u64; 3] = [0, 0, 0]
+    for q in rows {
+        widths[0] = std.num.max(widths[0], q.0.len())
+        widths[1] = std.num.max(widths[1], q.1.len())
+        widths[2] = std.num.max(widths[2], q.2.len())
+    }
+    let i: u64 = 0
+    for h in hops {
+        if h.kind == "during" { continue }
+        if i == rows.len() { break }
+        let q = rows[i]
+        i += 1
+        let what = pad(q.2, widths[2])
+        out.push("  ${paint.dim(pad(q.0, widths[0]))}  ${pad(q.1, widths[1])}  ${if q.3 { paint.blue(what) } else { what }}  ${paint.dim(source_line(t, h.file, h.line).trim())}\n")
+    }
+    if left > 0 { out.push("  ${paint.dim("and $left earlier changes")}\n") }
+    out
+}
+
+/// `refund.close` is `close`, and a test's name stays whole.
+priv fn last_part(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' && i + 1 < name.len() && name.byte(i + 1) != ' ' { from = i + 1 }
+    }
+    name[from..name.len()].clone()
+}
+
+@derive(std.Json)
+pub struct JsonVar {
+    pub name: str
+    pub ty: str
+    pub value: str
+    pub changed_at_step: u64
+}
+
+@derive(std.Json)
+pub struct JsonCall {
+    pub function: str
+    pub path: str
+    pub line: u64
+}
+
+@derive(std.Json)
+pub struct JsonState {
+    pub outcome: backflow.record.Outcome
+    pub step: u64
+    pub steps: u64
+    pub function: str
+    pub path: str
+    pub line: u64
+    pub source: str
+    pub values: Vec<JsonVar>
+    /// Innermost first.
+    pub called_from: Vec<JsonCall>
+}
+
+pub fn state_json(t: backflow.record.Trace, s: State) -> str {
+    let o = t.outcome
+    let j = JsonState { outcome: backflow.record.Outcome { kind: o.kind.clone(), title: o.title.clone(), path: o.path.clone(), line: o.line }, step: s.step, steps: s.total, function: "", path: "", line: 0, source: "", values: [], called_from: [] }
+    let i = s.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = s.frames[i]
+        if i + 1 == s.frames.len() {
+            j.function = t.functions[f.fun].name.clone()
+            j.path = t.files[f.file].path.clone()
+            j.line = f.line
+            j.source = source_line(t, f.file, f.line).trim()
+            for v in f.vars { j.values.push(JsonVar { name: v.name.clone(), ty: v.ty.clone(), value: shown(v), changed_at_step: v.step }) }
+        } else {
+            j.called_from.push(JsonCall { function: t.functions[f.fun].name.clone(), path: t.files[f.file].path.clone(), line: f.line })
+        }
+    }
+    std.json.encode(j)
+}
+
+@derive(std.Json)
+pub struct JsonHop {
+    pub step: u64
+    pub function: str
+    pub path: str
+    pub line: u64
+    pub source: str
+    pub name: str
+    pub value: str
+    /// What it was before, when it changed.
+    pub was: str
+    /// `set` where the value was made, `in` where it was passed in, `returned` where a call returned it, and `during`
+    /// where a call changed it in place.
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct JsonWhy {
+    pub name: str
+    /// Newest first.
+    pub trail: Vec<JsonHop>
+}
+
+pub fn why_json(t: backflow.record.Trace, x: backflow.trail.Index, name: str, hops: Vec<backflow.trail.Hop>) -> str {
+    let j = JsonWhy { name: name.clone(), trail: [] }
+    for h in hops {
+        j.trail.push(JsonHop { step: h.step, function: t.functions[x.calls[h.call].fun].name.clone(), path: t.files[h.file].path.clone(), line: h.line, source: source_line(t, h.file, h.line).trim(), name: h.name.clone(), value: h.text.clone(), was: h.was.clone(), kind: h.kind.clone() })
+    }
+    std.json.encode(j)
+}

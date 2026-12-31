@@ -1,0 +1,4 @@
+# GitHub doesn't know Blood yet, and would call this an HTML project because of the viewer.
+viewer/viewer.html linguist-vendored
+docs/** linguist-documentation
+*.sh text eol=lf

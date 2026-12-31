@@ -1,0 +1,539 @@
+/// Turns what the probes print into a recording that can be read in either direction.
+namespace backflow.record
+
+const NONE: u64 = 0xFFFF_FFFF
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Enter, Exit, Step, Value, Output }
+
+pub struct Event {
+    pub kind: Kind
+    pub probe: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    /// `ok`, `trap`, `assert`, `failure`, `timeout` or `exit`.
+    pub kind: str
+    /// What happened, in a few words: `division_by_zero`, `2 != 3`.
+    pub title: str
+    pub path: str
+    pub line: u64
+}
+
+@derive(std.Json)
+pub struct SourceFile {
+    pub path: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Place {
+    /// `value`, `return`, or `` for a place that holds no value.
+    pub role: str
+    pub file: u64
+    pub line: u64
+    pub fun: u64
+    pub name: str
+    pub ty: str
+    /// Set when the value couldn't be printed: `opaque` or `hidden`.
+    pub look: str
+}
+
+@derive(std.Json)
+pub struct Function {
+    pub name: str
+    pub file: u64
+    pub line: u64
+    pub is_test: bool
+}
+
+/// The recording as it's saved. Events are three parallel lists, which keeps the file small.
+@derive(std.Json)
+pub struct Trace {
+    pub version: u64
+    pub made_by: str
+    pub command: str
+    pub project: str
+    pub outcome: Outcome
+    pub files: Vec<SourceFile>
+    pub places: Vec<Place>
+    pub functions: Vec<Function>
+    /// One letter per event: `e`nter, e`x`it, `s`tep, `v`alue, `o`utput.
+    pub kinds: str
+    /// For each event, its place, or its text for output.
+    pub at: Vec<u64>
+    /// For each event, its text's index in `pool`, or 0.
+    pub says: Vec<u64>
+    pub pool: Vec<str>
+    /// Steps dropped from the front because the run was longer than the limit.
+    pub trimmed: u64
+    /// Parts of the program ran at the same time, so calls and values may be shown in the wrong function.
+    pub mixed: bool
+}
+
+/// Collects events as they arrive, keeping the latest `limit`.
+pub struct Tape {
+    pub events: Vec<Event>
+    pub limit: u64
+    pub trimmed: u64
+    /// Everything the program itself printed, with the crash report at its end.
+    pub tail: str
+    /// The folders of the project's packages.
+    pub folders: Vec<str>
+}
+
+pub fn tape(limit: u64, folders: Vec<str>) -> Tape { Tape { events: [], limit, trimmed: 0, tail: "", folders: folders.clone() } }
+
+/// What the program had printed on this line before `dbg` added `backflow_rt.blood:14: ` and the event.
+priv fn before(t: Tape, line: str, mark: u64) -> str {
+    let head: str = line[0..mark].clone()
+    let .Some(at) = (try head.find(backflow.runtime.FILE)).ok() else { return head }
+    let own: str = head[0..at].clone()
+    // A package in a subfolder prints the folder too.
+    for f in t.folders {
+        if f.len() > 0 && own.ends_with("$f/") { return own[0..(own.len() - f.len() - 1)].clone() }
+    }
+    own
+}
+
+priv fn output(mut t: Tape, text: str) {
+    t.tail.push(text)
+    if t.tail.len() > 200_000 {
+        let from = t.tail.floor_char_boundary(t.tail.len() - 100_000)
+        t.tail = t.tail[from..t.tail.len()].clone()
+    }
+    t.events.push(Event { kind: .Output, probe: 0, text: text.clone() })
+}
+
+/// Reads one line of the program's output.
+pub fn line(mut t: Tape, text: str, ends: bool) {
+    let .Some(m) = (try text.find(backflow.runtime.MARK)).ok() else {
+        output(mut t, if ends { "$text\n" } else { text.clone() })
+        return
+    }
+    let own = before(t, text, m)
+    if own.len() > 0 { output(mut t, own) }
+    let i = m + backflow.runtime.MARK.len()
+    if i >= text.len() { return }
+    let letter = text.byte(i)
+    let id: u64 = 0
+    i += 1
+    while i < text.len() && backflow.lex.is_digit(text.byte(i)) {
+        id = id * 10 + (text.byte(i) - '0').to_u64()
+        i += 1
+    }
+    let says: str = if i + 1 <= text.len() && letter == 'v' { text[(i + 1)..text.len()].clone() } else { "" }
+    let kind: Kind = match letter {
+        'e' => .Enter,
+        'x' => .Exit,
+        'l' => .Step,
+        _ => .Value,
+    }
+    t.events.push(Event { kind, probe: id, text: move says })
+    if t.events.len() >= t.limit * 2 { trim(mut t) }
+}
+
+struct Live {
+    probe: u64
+    names: Vec<str>
+    probes: Vec<u64>
+    texts: Vec<str>
+}
+
+/// Drops the oldest events, and replaces them with the calls and values that were still alive.
+priv fn trim(mut t: Tape) {
+    let cut = t.events.len() - t.limit
+    let frames: Vec<Live> = []
+    for i in 0..cut {
+        let e = t.events[i]
+        match e.kind {
+            .Enter => frames.push(Live { probe: e.probe, names: [], probes: [], texts: [] }),
+            .Exit => {
+                if frames.len() > 0 { let _ = (try frames.pop()).ok() }
+            },
+            .Value => {
+                if frames.len() > 0 {
+                    let top = frames.len() - 1
+                    let known = NONE
+                    for k in 0..frames[top].probes.len() {
+                        if frames[top].probes[k] == e.probe { known = k }
+                    }
+                    if known == NONE {
+                        frames[top].probes.push(e.probe)
+                        frames[top].texts.push(e.text.clone())
+                    } else {
+                        frames[top].texts[known] = e.text.clone()
+                    }
+                }
+            },
+            .Step => t.trimmed += 1,
+            .Output => {},
+        }
+    }
+    let kept: Vec<Event> = []
+    for f in frames {
+        kept.push(Event { kind: .Enter, probe: f.probe, text: "" })
+        for k in 0..f.probes.len() { kept.push(Event { kind: .Value, probe: f.probes[k], text: f.texts[k].clone() }) }
+    }
+    for i in cut..t.events.len() { kept.push(Event { kind: t.events[i].kind, probe: t.events[i].probe, text: t.events[i].text.clone() }) }
+    t.events = move kept
+}
+
+/// Reads a whole report at once.
+pub fn lines(mut t: Tape, text: str) {
+    for l in text.lines() { line(mut t, l, true) }
+}
+
+/// The index just past the `}` that closes the brace at `open`, or `NONE`.
+priv fn closing(s: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..s.len() {
+        let b = s.byte(i)
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    NONE
+}
+
+/// A byte is often a character: `101 'e'`.
+priv fn letter_of(s: str) -> str {
+    let n = (try std.num.parse_u64(s)).ok() ?? 0
+    if n < 33 || n > 126 { return s.clone() }
+    let out = "$s '"
+    out.push_byte(n.to_u8())
+    out.push("'")
+    out
+}
+
+/// `Option.Some { value: 4 }` reads better as `Some(4)`.
+pub fn tidy(s: str) -> str {
+    let out = s.clone()
+    if out.contains("Option.None") { out = out.replace("Option.None", "None") }
+    let long: [str; 3] = ["Option.Some { value: ", "Result.Ok { value: ", "Result.Err { error: "]
+    let short: [str; 3] = ["Some(", "Ok(", "Err("]
+    for k in 0..3u64 {
+        while (try out.find(long[k])).ok() is .Some(a) {
+            let end = closing(out, a + ((try long[k].find("{")).ok() ?? 0))
+            if end == NONE { return out }
+            let inner: str = out[(a + long[k].len())..(end - 1)].trim()
+            out = "${out[0..a]}${short[k]}$inner)${out[end..out.len()]}"
+        }
+    }
+    out
+}
+
+/// `dbg` calls of the author's own name a line of the copy. This puts back the line they wrote.
+pub fn relocate(mut t: Tape, plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>) {
+    for i in 0..t.events.len() {
+        if t.events[i].kind != .Output { continue }
+        let text = t.events[i].text.clone()
+        if backflow.agree.spot(text) is .Some(x) {
+            for f in 0..plan.files.len() {
+                if plan.files[f].path != x.path || x.line == 0 || x.line > marks[f].len() { continue }
+                let head = "${x.path}:${x.line}: "
+                if text.starts_with(head) { t.events[i].text = "${x.path}:${marks[f][x.line - 1].line}: ${text[head.len()..text.len()]}" }
+            }
+        }
+    }
+}
+
+/// What the program itself printed, without the crash report, ending in a line break.
+pub fn printed(t: Tape) -> str {
+    let out = ""
+    if t.trimmed > 0 {
+        out = t.tail.clone()
+        for lead in ["blood trap: ", "blood failure: "] {
+            if (try out.find(lead)).ok() is .Some(a) {
+                if a == 0 || out.byte(a - 1) == '\n' { out = out[0..a].clone() }
+            }
+        }
+    } else {
+        for e in t.events {
+            if e.kind == .Output { out.push(e.text) }
+        }
+    }
+    if out.len() > 0 && !out.ends_with("\n") { out.push("\n") }
+    out
+}
+
+/// Finds a crash report in the program's output, and removes it from there.
+pub fn outcome(mut t: Tape, plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>, status: str) -> Outcome {
+    let o = Outcome { kind: "ok", title: "", path: "", line: 0 }
+    let first = NONE
+    for i in 0..t.events.len() {
+        if t.events[i].kind == .Output && (t.events[i].text.starts_with("blood trap: ") || t.events[i].text.starts_with("blood failure: ")) { first = i }
+    }
+    if first == NONE {
+        if status != "ok" {
+            o.kind = if status.starts_with("timed out") { "timeout" } else { "exit" }
+            o.title = status.clone()
+        }
+        return o
+    }
+    let head = t.events[first].text.trim()
+    let extra = ""
+    for i in (first + 1)..t.events.len() {
+        if t.events[i].kind != .Output { continue }
+        let l = t.events[i].text.trim()
+        if l.starts_with("backtrace:") { break }
+        if l.len() > 0 && !l.starts_with("#") {
+            if extra.len() > 0 { extra.push(" ") }
+            extra.push(l)
+        }
+    }
+    if head.starts_with("blood trap: ") {
+        o.kind = "trap"
+        let rest: str = head[12..head.len()].clone()
+        o.title = if (try rest.find(" in ")).ok() is .Some(a) { rest[0..a].clone() } else { rest.clone() }
+    } else if head.contains("assert failed") {
+        o.kind = "assert"
+        o.title = if extra.len() > 0 { "assert failed: $extra" } else { "assert failed" }
+    } else {
+        o.kind = "failure"
+        o.title = "failed with ${head[15..head.len()]}"
+        if extra.len() > 0 { o.title = "${o.title} $extra" }
+    }
+    // `at FILE:LINE` or `(FILE:LINE)`, in the copy's own line numbers.
+    let place = ""
+    if (try head.find(" at ")).ok() is .Some(a) { place = head[(a + 4)..head.len()].clone() }
+    if place == "" {
+        let from: u64 = 0
+        while (try head.find_from("(", from)).ok() is .Some(a) {
+            place = head[(a + 1)..head.len()].clone()
+            from = a + 1
+        }
+    }
+    if backflow.agree.spot(place) is .Some(x) {
+        o.path = x.path.clone()
+        o.line = x.line
+        for i in 0..plan.files.len() {
+            if plan.files[i].path == x.path && x.line > 0 && x.line <= marks[i].len() { o.line = marks[i][x.line - 1].line }
+        }
+    }
+    t.events.truncate(first)
+    o
+}
+
+/// Leaves only the last test case, when a test ran several.
+pub fn last_case(mut t: Tape, plan: backflow.weave.Plan) {
+    let from: u64 = 0
+    for i in 0..t.events.len() {
+        let e = t.events[i]
+        if e.kind != .Enter || e.probe >= plan.probes.len() { continue }
+        let f = plan.probes[e.probe].fun
+        if f != NONE && plan.funs[f].is_test { from = i }
+    }
+    if from == 0 { return }
+    let kept: Vec<Event> = []
+    for i in from..t.events.len() { kept.push(Event { kind: t.events[i].kind, probe: t.events[i].probe, text: t.events[i].text.clone() }) }
+    t.events = move kept
+}
+
+/// Builds the recording: only the files and functions that ran, and only values that changed.
+pub fn build(t: Tape, plan: backflow.weave.Plan, move o: Outcome, command: str, project: str) -> Trace {
+    let tr = Trace { version: 1, made_by: "backflow ${backflow.VERSION}", command: command.clone(), project: project.clone(), outcome: move o, files: [], places: [], functions: [], kinds: "", at: [], says: [], pool: [""], trimmed: t.trimmed, mixed: false }
+    let files: Map<u64, u64> = Map.new()
+    let funs: Map<u64, u64> = Map.new()
+    let places: Map<u64, u64> = Map.new()
+    let texts: Map<str, u64> = Map.new()
+    // What each live call last recorded for each variable.
+    let frames: Vec<Map<str, str>> = [Map.new()]
+    // The function of each live call. An event from any other function means two tasks took turns.
+    let live: Vec<u64> = []
+    for e in t.events {
+        if e.kind == .Output {
+            tr.kinds.push("o")
+            tr.at.push(0)
+            tr.says.push(intern(mut tr.pool, mut texts, e.text))
+            continue
+        }
+        if e.probe >= plan.probes.len() { continue }
+        let p = plan.probes[e.probe]
+        let text = if p.look == .Hidden { "hidden" } else if p.look == .Opaque { "" } else if p.ty == "u8" { letter_of(e.text) } else { tidy(e.text) }
+        if e.kind == .Enter {
+            live.push(p.fun)
+        } else {
+            if live.len() == 0 || live[live.len() - 1] != p.fun { tr.mixed = true }
+            if e.kind == .Exit { let _ = (try live.pop()).ok() }
+        }
+        match e.kind {
+            .Enter => frames.push(Map.new()),
+            .Exit => if frames.len() > 1 { let _ = (try frames.pop()).ok() },
+            .Value => {
+                if p.role == .Value {
+                    let top = frames.len() - 1
+                    if frames[top].get_view(p.name) is .Some(old) {
+                        if old == text { continue }
+                    }
+                    frames[top].insert(p.name.clone(), text.clone())
+                }
+            },
+            _ => {},
+        }
+        let at = places.lookup(e.probe) ?? NONE
+        if at == NONE {
+            let file = files.lookup(p.file) ?? NONE
+            if file == NONE {
+                file = tr.files.len()
+                files.insert(p.file, file)
+                tr.files.push(SourceFile { path: plan.files[p.file].path.clone(), text: plan.files[p.file].source.clone() })
+            }
+            let fun: u64 = 0
+            if p.fun != NONE {
+                fun = funs.lookup(p.fun) ?? NONE
+                if fun == NONE {
+                    fun = tr.functions.len()
+                    funs.insert(p.fun, fun)
+                    let f = plan.funs[p.fun]
+                    tr.functions.push(Function { name: f.name.clone(), file, line: f.line, is_test: f.is_test })
+                }
+            }
+            at = tr.places.len()
+            places.insert(e.probe, at)
+            let role: str = match p.role {
+                .Value => "value",
+                .Ret | .Give => "return",
+                _ => "",
+            }
+            let look: str = match p.look {
+                .Opaque => "opaque",
+                .Hidden => "hidden",
+                _ => "",
+            }
+            tr.places.push(Place { role, file, line: p.line, fun, name: p.name.clone(), ty: p.ty.replace("std.", ""), look })
+        }
+        let letter: str = match e.kind {
+            .Enter => "e",
+            .Exit => "x",
+            .Step => "s",
+            _ => "v",
+        }
+        tr.kinds.push(letter)
+        tr.at.push(at)
+        tr.says.push(if e.kind == .Value { intern(mut tr.pool, mut texts, text) } else { 0 })
+    }
+    tr
+}
+
+priv fn intern(mut pool: Vec<str>, mut seen: Map<str, u64>, text: str) -> u64 {
+    if text == "" { return 0 }
+    if seen.lookup(text) is .Some(i) { return i }
+    let i = pool.len()
+    pool.push(text.clone())
+    seen.insert(text.clone(), i)
+    i
+}
+
+/// Runs a program and records it until it ends, or until the time is up.
+pub fn run(mut t: Tape, program: str, args: Vec<str>, cwd: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, options)?
+    let begun = std.sys.Clock.now()
+    let budget = seconds * 1_000_000_000
+    let rest = std.bytes.Bytes.new()
+    let status = "ok"
+    let open = true
+    while open {
+        let spent = std.sys.Clock.now() - begun
+        if spent >= budget {
+            status = "timed out after $seconds s"
+            break
+        }
+        let got: u64 = 0
+        let waited = false
+        try { got = child.read_stdout_within(mut rest, std.num.min(budget - spent, 250_000_000))? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { waited = true } else { open = false }
+            },
+        }
+        if waited { continue }
+        if got == 0 { open = false }
+        let from: u64 = 0
+        for i in 0..rest.len() {
+            if rest.byte(i) == '\n' {
+                line(mut t, std.text.from_utf8_lossy(rest.view_of()[from..i]), true)
+                from = i + 1
+            }
+        }
+        if from > 0 {
+            let left = rest.view_of()[from..rest.len()].to_vec()
+            rest.clear()
+            rest.push_bytes(left)
+        }
+    }
+    if rest.len() > 0 { line(mut t, std.text.from_utf8_lossy(rest.view_of()), false) }
+    if status != "ok" {
+        child.abort()
+        return status
+    }
+    let done = child.wait()?
+    match done {
+        .Code(code) => if code != 0 { "exit code $code" } else { "ok" },
+        .Signal(number) => "stopped by signal $number",
+        _ => "ok",
+    }
+}
+
+test "events are read from dbg lines" {
+    let t = tape(100, ["", "sub"])
+    line(mut t, "backflow_rt.blood:9: ~bf~e3", true)
+    line(mut t, "no newlinesub/backflow_rt.blood:20: ~bf~v12 [1, 2]", true)
+    line(mut t, "hello", true)
+    assert t.events.len() == 4
+    assert t.events[0].kind == .Enter && t.events[0].probe == 3
+    assert t.events[1].kind == .Output && t.events[1].text == "no newline"
+    assert t.events[2].kind == .Value && t.events[2].probe == 12 && t.events[2].text == "[1, 2]"
+    assert t.events[3].text == "hello\n"
+}
+
+test "a byte shows its character" {
+    assert letter_of("101") == "101 'e'"
+    assert letter_of("10") == "10"
+}
+
+test "options are shortened, also when nested" {
+    assert tidy("Option.Some { value: 4 }") == "Some(4)"
+    assert tidy("A { x: Option.None, y: Option.Some { value: B { z: Option.Some { value: 1 } } } }") == "A { x: None, y: Some(B { z: Some(1) }) }"
+    assert tidy("Option.Some { value: a } b") == "Some(a) b"
+    assert tidy("Option.Some { value: {") == "Option.Some { value: {"
+}
+
+test "a long run keeps its live calls and values" {
+    let t = tape(10, [])
+    line(mut t, "~bf~e0", true)
+    line(mut t, "~bf~v1 7", true)
+    for _ in 0..40u64 { line(mut t, "~bf~l2", true) }
+    assert t.events.len() < 30
+    assert t.events[0].kind == .Enter && t.events[0].probe == 0
+    assert t.events[1].kind == .Value && t.events[1].text == "7"
+    assert t.trimmed > 0
+}
+
+/// Two functions, `a` and `b`, with an enter and a step probe each.
+priv fn two_functions() -> backflow.weave.Plan {
+    let plan = backflow.weave.blank()
+    backflow.weave.add(mut plan, "m.blood", "namespace m\nfn a() {\n    g()\n}\nfn b() {\n    g()\n}\n", "m", [], true)
+    plan
+}
+
+priv fn recorded(events: Vec<str>) -> Trace {
+    let t = tape(100, [])
+    for e in events { line(mut t, "~bf~$e", true) }
+    build(t, two_functions(), Outcome { kind: "ok", title: "", path: "", line: 0 }, "run", "m")
+}
+
+test "tasks that take turns are noticed" {
+    // Probes 0 and 1 are in `a`, 2 and 3 in `b`.
+    assert !recorded(["e0", "l1", "e2", "l3", "x2", "x0"]).mixed
+    assert recorded(["e0", "e2", "l1", "l3", "x0", "x2"]).mixed
+}

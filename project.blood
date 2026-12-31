@@ -1,0 +1,216 @@
+/// Finds the project around a folder and keeps Backflow's own copy of it in the cache. The project is only ever read.
+namespace backflow.project
+
+pub struct Source {
+    pub path: str
+    pub text: str
+}
+
+pub struct Project {
+    pub root: str
+    /// The copy, under the cache folder.
+    pub copy: str
+    /// Where recordings for this project are kept.
+    pub home: str
+    pub sources: Vec<Source>
+    /// Every other file a build or a test might read.
+    pub others: Vec<str>
+    /// Files left out of the copy because of their size, or because they hold secrets.
+    pub skipped: Vec<str>
+}
+
+/// Files larger than this aren't copied, unless they're Blood.
+const BIG: u64 = 8_000_000
+
+const SKIP: [str; 6] = ["node_modules", "target", "dist", "build", "zig-out", "venv"]
+
+/// Files that hold passwords and keys by convention. They stay where they are.
+priv fn private(name: str) -> bool {
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key") || name.starts_with("id_rsa") || name.starts_with("id_ed25519")
+}
+
+priv fn skips(name: str) -> bool {
+    for s in SKIP {
+        if s == name { return true }
+    }
+    false
+}
+
+pub struct NoProject { pub from: str }
+
+/// The nearest folder with a `package.blood`, or the workspace that holds it.
+pub fn root(from: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NoProject } {
+    let dir = std.sys.Fs.resolve(from)?
+    let found: Option<str> = .None
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { return dir }
+        if found is .None && std.sys.Fs.exists(std.path.join(dir, "package.blood"))? { found = .Some(dir.clone()) }
+        let up = (try std.path.parent(dir)).ok() ?? ""
+        if up == "" || up == dir { break }
+        dir = up
+    }
+    let .Some(r) = found else { fail NoProject { from: from.clone() } }
+    r
+}
+
+pub fn cache() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BACKFLOW_CACHE") is .Some(c) { return c.clone() }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(c) {
+        if c.starts_with("/") { return std.path.join(c, "backflow") }
+    }
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache/backflow")
+}
+
+pub fn home(root: str) -> str needs { std.sys.Env } {
+    let name = (try std.path.file_name(root)).ok() ?? "project"
+    std.path.join(cache(), "$name-${std.hash.wyhash(std.bytes.of_str(root), 7)}")
+}
+
+priv fn gather(mut p: Project, rel: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 24 { return }
+    let dir = if rel == "" { p.root.clone() } else { std.path.join(p.root, rel) }
+    for entry in std.sys.Fs.list(dir)? {
+        let path = if rel == "" { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                if entry.name.starts_with(".") || (skips(entry.name) && depth < 2) { continue }
+                gather(mut p, path, depth + 1)?
+            },
+            .File => {
+                if entry.name.ends_with(".blood") {
+                    let text = (try std.sys.Fs.read_text(std.path.join(p.root, path))).ok() ?? ""
+                    p.sources.push(Source { path, text })
+                } else {
+                    let size = std.sys.Fs.stat(std.path.join(p.root, path))?.len
+                    if size > BIG || private(entry.name) { p.skipped.push(path) } else { p.others.push(path) }
+                }
+            },
+            // Blood refuses links inside a package, so a project that builds has none that matter.
+            _ => {},
+        }
+    }
+}
+
+pub fn read(root: str) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let h = home(root)
+    let p = Project { root: root.clone(), copy: std.path.join(h, "copy"), home: h, sources: [], others: [], skipped: [] }
+    gather(mut p, "", 0)?
+    p
+}
+
+/// Whether a file is a manifest, which is copied but never probed.
+pub fn is_manifest(path: str) -> bool {
+    path == "package.blood" || path == "workspace.blood" || path.ends_with("/package.blood") || path.ends_with("/workspace.blood")
+}
+
+/// The folder part of a relative path, or `""`.
+pub fn folder(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last = .Some(i) }
+    }
+    if last is .Some(i) { path[0..i].clone() } else { "" }
+}
+
+/// The value of `name:` in a `package.blood`.
+pub fn package_name(manifest: str) -> str {
+    let t = backflow.lex.tokens(manifest)
+    for i in 0..t.len() {
+        if i + 2 < t.len() && backflow.lex.is(manifest, t[i], "name") && backflow.lex.is(manifest, t[i + 1], ":") && t[i + 2].kind == .Text {
+            return manifest[(t[i + 2].start + 1)..(t[i + 2].end - 1)].clone()
+        }
+    }
+    ""
+}
+
+pub struct Package {
+    pub name: str
+    pub folder: str
+}
+
+pub fn packages(p: Project) -> Vec<Package> {
+    let out: Vec<Package> = []
+    for s in p.sources {
+        if s.path == "package.blood" || s.path.ends_with("/package.blood") {
+            out.push(Package { name: package_name(s.text), folder: folder(s.path) })
+        }
+    }
+    out
+}
+
+/// The package a file belongs to: the one in the nearest folder above it.
+pub fn package_of(all: Vec<Package>, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..all.len() {
+        let f = all[i].folder.clone()
+        if f == "" || path.starts_with("$f/") {
+            if best is .None || f.len() >= depth {
+                best = .Some(i)
+                depth = f.len()
+            }
+        }
+    }
+    best
+}
+
+/// Writes a file unless it already holds this text, so Blood's own cache stays warm.
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(old) {
+        if old == text { return }
+    }
+    std.sys.Fs.make_dir_all(folder(path))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Brings the copy's other files up to date, and removes what the project no longer has.
+pub fn sync(p: Project, written: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.copy)?
+    let keep: Set<str> = Set.new()
+    for path in p.others {
+        let _ = keep.insert(path.clone())
+        let from = std.path.join(p.root, path)
+        let to = std.path.join(p.copy, path)
+        let a = std.sys.Fs.stat(from)?
+        let same = false
+        if (try std.sys.Fs.stat(to)).ok() is .Some(b) { same = b.len == a.len && b.modified.ns >= a.modified.ns }
+        if same { continue }
+        std.sys.Fs.make_dir_all(folder(to))?
+        let _ = std.sys.Fs.copy_file(from, to)?
+    }
+    for path in written { let _ = keep.insert(path.clone()) }
+    prune(p.copy, "", keep)?
+}
+
+/// Deletes files under the copy that aren't in `keep`. It only ever looks inside the copy.
+priv fn prune(copy: str, rel: str, keep: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel == "" { copy.clone() } else { std.path.join(copy, rel) }
+    for entry in std.sys.Fs.list(dir)? {
+        let path = if rel == "" { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => if !entry.name.starts_with(".") { prune(copy, path, keep)? },
+            _ => if !keep.contains(path) { std.sys.Fs.remove(std.path.join(copy, path))? },
+        }
+    }
+}
+
+test "a file belongs to the nearest package" {
+    let all: Vec<Package> = [Package { name: "app", folder: "" }, Package { name: "lib", folder: "pkg/lib" }]
+    assert package_of(all, "main.blood") == .Some(0)
+    assert package_of(all, "pkg/lib/a.blood") == .Some(1)
+    assert package_of(all, "pkg/library.blood") == .Some(0)
+}
+
+test "the name comes from the manifest" {
+    assert package_name("// name: \"no\"\nPackage {\n    name: \"app.core\"\n}\n") == "app.core"
+}
+
+test "files with secrets aren't copied" {
+    assert private(".env") && private(".env.local") && private("server.pem")
+    assert !private("environment.txt") && !private("keys.json")
+}
+
+test "folders of paths" {
+    assert folder("a/b/c.blood") == "a/b"
+    assert folder("c.blood") == ""
+}

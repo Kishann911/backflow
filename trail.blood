@@ -1,0 +1,357 @@
+/// Follows a value back to where it came from: through the changes in its own function, out to the caller that passed
+/// it in, and into the calls that returned or changed it. A hop between functions is made only when the values on both
+/// sides are the same, so a trail can stop early but it doesn't guess.
+namespace backflow.trail
+
+const NONE: u64 = 0xFFFF_FFFF
+
+pub struct Change {
+    /// The event that recorded it.
+    pub ev: u64
+    pub name: str
+    pub text: str
+    pub place: u64
+    /// It came in with the call.
+    pub param: bool
+}
+
+pub struct Call {
+    pub fun: u64
+    pub parent: u64
+    pub enter: u64
+    pub exit: u64
+    /// The events of its own steps.
+    pub steps: Vec<u64>
+    pub changes: Vec<Change>
+    pub returned: str
+}
+
+pub struct Index {
+    pub calls: Vec<Call>
+    /// The step each event belongs to.
+    pub step: Vec<u64>
+    /// The innermost call at the end of the recording.
+    pub last: u64
+}
+
+/// One line of an answer to "why".
+pub struct Hop {
+    pub step: u64
+    pub call: u64
+    pub file: u64
+    pub line: u64
+    pub name: str
+    pub text: str
+    /// What it was before, or `""`.
+    pub was: str
+    /// `set` where the value was made, `in` where it was passed in, `returned` where a call returned it, and `during`
+    /// where a call changed it in place.
+    pub kind: str
+}
+
+pub fn index(t: backflow.record.Trace) -> Index {
+    let x = Index { calls: [], step: [], last: NONE }
+    let cur = NONE
+    let step: u64 = 0
+    let end = t.kinds.len()
+    let final_call = NONE
+    for i in 0..end {
+        let k = t.kinds.byte(i)
+        if k == 's' { step += 1 }
+        x.step.push(step)
+        if k == 'o' { continue }
+        let p = t.places[t.at[i]]
+        if k == 'e' || cur == NONE {
+            x.calls.push(Call { fun: p.fun, parent: cur, enter: i, exit: end, steps: [], changes: [], returned: "" })
+            cur = x.calls.len() - 1
+        }
+        match k {
+            's' => {
+                x.calls[cur].steps.push(i)
+                final_call = cur
+            },
+            'v' => {
+                let text: str = t.pool[t.says[i]].clone()
+                if p.role == "value" {
+                    x.calls[cur].changes.push(Change { ev: i, name: p.name.clone(), text, place: t.at[i], param: x.calls[cur].steps.len() == 0 })
+                } else {
+                    x.calls[cur].returned = move text
+                }
+            },
+            'x' => {
+                x.calls[cur].exit = i
+                cur = x.calls[cur].parent
+            },
+            _ => {},
+        }
+    }
+    // A failure passed up by `?` leaves every call. Where it began is the innermost call that ran last.
+    if t.outcome.kind != "failure" {
+        while final_call != NONE && x.calls[final_call].exit < end && x.calls[final_call].parent != NONE { final_call = x.calls[final_call].parent }
+    }
+    x.last = final_call
+    x
+}
+
+/// Whether `word` appears in `line` as a whole word.
+pub fn mentions(line: str, word: str) -> bool {
+    let from: u64 = 0
+    while (try line.find_from(word, from)).ok() is .Some(a) {
+        let b = a + word.len()
+        if (a == 0 || !backflow.lex.is_word(line.byte(a - 1))) && (b >= line.len() || !backflow.lex.is_word(line.byte(b))) { return true }
+        from = b
+    }
+    false
+}
+
+/// The last step of `call` before event `ev`.
+priv fn step_before(x: Index, call: u64, ev: u64) -> u64 {
+    let best = NONE
+    for s in x.calls[call].steps {
+        if s >= ev { break }
+        best = s
+    }
+    best
+}
+
+/// What `name` held in `call` just before `ev`, as an index into its changes.
+priv fn held(x: Index, call: u64, name: str, ev: u64) -> u64 {
+    let best = NONE
+    for i in 0..x.calls[call].changes.len() {
+        let c = x.calls[call].changes[i]
+        if c.ev >= ev { break }
+        if c.name == name { best = i }
+    }
+    best
+}
+
+/// The variable of `call` that held exactly `text` just before `ev`. With a `line`, it must be mentioned there.
+priv fn holder(x: Index, call: u64, text: str, ev: u64, line: str) -> str {
+    let i = x.calls[call].changes.len()
+    let seen: Set<str> = Set.new()
+    while i > 0 {
+        i -= 1
+        let c = x.calls[call].changes[i]
+        if c.ev >= ev || !seen.insert(c.name.clone()) { continue }
+        if c.text == text && (line == "" || mentions(line, c.name)) { return c.name.clone() }
+    }
+    ""
+}
+
+pub struct Trail { pub hops: Vec<Hop> }
+
+const MOST: u64 = 400
+
+/// Adds the changes of `name` in `call` before `ev`, newest first, with the calls behind each. `inside` leaves out the
+/// value it came in with, because the caller's own changes come next anyway.
+priv fn follow(t: backflow.record.Trace, x: Index, mut out: Trail, call: u64, name: str, ev: u64, inside: bool, depth: u64) {
+    if depth > 40 { return }
+    let i = x.calls[call].changes.len()
+    while i > 0 && out.hops.len() < MOST {
+        i -= 1
+        let c = x.calls[call].changes[i]
+        if c.ev >= ev || c.name != name { continue }
+        if inside && c.param { return }
+        let p = t.places[c.place]
+        let before = held(x, call, name, c.ev)
+        let was: str = if before == NONE { "" } else { x.calls[call].changes[before].text.clone() }
+        let known = p.look == "" && c.text.len() > 0
+        let parent = x.calls[call].parent
+        if c.param {
+            let hop = Hop { step: x.step[c.ev], call, file: p.file, line: p.line, name: name.clone(), text: c.text.clone(), was: "", kind: "in" }
+            if parent == NONE {
+                hop.kind = "set"
+                out.hops.push(move hop)
+                return
+            }
+            let s = step_before(x, parent, x.calls[call].enter)
+            let line = ""
+            if s != NONE {
+                let from = t.places[t.at[s]]
+                hop.step = x.step[s]
+                hop.call = parent
+                hop.file = from.file
+                hop.line = from.line
+                line = backflow.report.source_line(t, from.file, from.line)
+            }
+            out.hops.push(move hop)
+            if !known || line == "" { return }
+            let source = holder(x, parent, c.text, x.calls[call].enter, line)
+            if source != "" { follow(t, x, mut out, parent, source, x.calls[call].enter, false, depth + 1) }
+            return
+        }
+        // The step that made the change, and the calls it made on the way.
+        let s = step_before(x, call, c.ev)
+        // A name bound by a loop or a pattern changes on that line, which has no step of its own the second time round.
+        let bound = s == NONE || t.places[t.at[s]].line != p.line
+        let hop = Hop { step: if bound { x.step[c.ev] + 1 } else { x.step[s] }, call, file: p.file, line: p.line, name: name.clone(), text: c.text.clone(), was, kind: "set" }
+        let inner = NONE
+        let source = ""
+        let returned = false
+        if known && !bound {
+            let j = call + 1
+            while j < x.calls.len() && x.calls[j].enter < c.ev {
+                let k = x.calls[j]
+                if k.parent == call && k.enter > s && k.exit < c.ev {
+                    if k.returned == c.text {
+                        inner = j
+                        returned = true
+                        source = holder(x, j, c.text, k.exit, "")
+                    } else if holder(x, j, c.text, k.exit, "") != "" && k.returned == "" {
+                        inner = j
+                        returned = false
+                        source = holder(x, j, c.text, k.exit, "")
+                    }
+                }
+                j += 1
+            }
+        }
+        if inner != NONE && source != "" {
+            hop.kind = if returned { "returned" } else { "during" }
+            out.hops.push(move hop)
+            follow(t, x, mut out, inner, source, x.calls[inner].exit, !returned, depth + 1)
+            // A returned value was made in there. A value changed in place goes on in this function.
+            if returned { return }
+            continue
+        }
+        out.hops.push(move hop)
+    }
+}
+
+/// Where the value `name` has at `step` came from, newest first. It's looked for in the innermost call, then outwards.
+pub fn why(t: backflow.record.Trace, name: str, step: u64) -> Vec<Hop> {
+    let x = index(t)
+    let ev = t.kinds.len()
+    let call = x.last
+    for i in 0..t.kinds.len() {
+        if t.kinds.byte(i) == 's' && x.step[i] == step {
+            ev = i
+            for c in 0..x.calls.len() {
+                for s in x.calls[c].steps {
+                    if s == i { call = c }
+                }
+            }
+            break
+        }
+    }
+    let out = Trail { hops: [] }
+    while call != NONE {
+        if held(x, call, name, ev) != NONE {
+            follow(t, x, mut out, call, name, ev, false, 0)
+            break
+        }
+        call = x.calls[call].parent
+    }
+    out.hops
+}
+
+pub struct Diff {
+    /// The field it's in, or `""`.
+    pub field: str
+    pub was: str
+    pub now: str
+}
+
+priv fn joined(b: u8) -> bool { backflow.lex.is_word(b) || b == '.' || b == '-' || b == '"' }
+
+/// The part of a value that changed: `count: 1` to `count: 0`, not the whole struct twice.
+pub fn diff(was: str, now: str) -> Diff {
+    let most = std.num.min(was.len(), now.len())
+    let a: u64 = 0
+    while a < most && was.byte(a) == now.byte(a) { a += 1 }
+    while a > 0 && (joined(now.byte(a - 1)) || !now.is_char_boundary(a)) { a -= 1 }
+    let z: u64 = 0
+    while z < most - a && was.byte(was.len() - 1 - z) == now.byte(now.len() - 1 - z) { z += 1 }
+    while z > 0 && (joined(now.byte(now.len() - z)) || !now.is_char_boundary(now.len() - z)) { z -= 1 }
+    // Keep brackets whole: `None` to `Some(4)`, not `None` to `Some(4`.
+    let open: u64 = 0
+    for i in a..(now.len() - z) {
+        if now.byte(i) == '(' || now.byte(i) == '[' || now.byte(i) == '{' { open += 1 }
+        if open > 0 && (now.byte(i) == ')' || now.byte(i) == ']' || now.byte(i) == '}') { open -= 1 }
+    }
+    while open > 0 && z > 0 {
+        let b = now.byte(now.len() - z)
+        z -= 1
+        if b == ')' || b == ']' || b == '}' { open -= 1 }
+    }
+    let field = ""
+    let k = a
+    // `last: Some(` before the change still means it's in `last`.
+    while k > 0 && (backflow.lex.is_word(now.byte(k - 1)) || now.byte(k - 1) == '(' || now.byte(k - 1) == '"') { k -= 1 }
+    if k > 2 && now.byte(k - 1) == ' ' && now.byte(k - 2) == ':' {
+        let f = k - 2
+        while f > 0 && backflow.lex.is_word(now.byte(f - 1)) { f -= 1 }
+        field = now[f..(k - 2)].clone()
+    }
+    Diff { field, was: was[a..(was.len() - z)].clone(), now: now[a..(now.len() - z)].clone() }
+}
+
+test "a change is cut down to the field that changed" {
+    let d = diff("Day { count: 1, total: 2150 }", "Day { count: 0, total: 2150 }")
+    assert d.field == "count" && d.was == "1" && d.now == "0"
+    let e = diff("D { last: None, n: 1 }", "D { last: Some(a b), n: 1 }")
+    assert e.field == "last" && e.was == "None" && e.now == "Some(a b)"
+    let h = diff("D { last: Some(a b), n: 1 }", "D { last: Some(c b), n: 1 }")
+    assert h.field == "last" && h.was == "a" && h.now == "c"
+    let f = diff("12", "120")
+    assert f.field == "" && f.was == "12" && f.now == "120"
+    let g = diff("[1, 2]", "[1, 2, 3]")
+    assert g.now.contains("3")
+}
+
+test "a name is found only as a whole word" {
+    assert mentions("let each = average(day)", "day")
+    assert !mentions("let days = 1", "day")
+}
+
+priv fn place(role: str, line: u64, fun: u64, name: str) -> backflow.record.Place {
+    backflow.record.Place { role: role.clone(), file: 0, line, fun, name: name.clone(), ty: "", look: "" }
+}
+
+priv fn f(name: str, line: u64) -> backflow.record.Function {
+    backflow.record.Function { name: name.clone(), file: 0, line, is_test: false }
+}
+
+/// `main` makes `d` by calling `make`, which sets `r`, and passes it to `use`.
+priv fn sample() -> backflow.record.Trace {
+    let places: Vec<backflow.record.Place> = [place("", 1, 0, ""), place("", 2, 0, ""), place("", 5, 1, ""), place("", 6, 1, ""), place("value", 6, 1, "r"), place("return", 7, 1, ""), place("value", 2, 0, "d"), place("", 3, 0, ""), place("", 9, 2, ""), place("value", 9, 2, "p"), place("", 10, 2, "")]
+    backflow.record.Trace {
+        version: 1, made_by: "", command: "", project: "",
+        outcome: backflow.record.Outcome { kind: "trap", title: "", path: "", line: 0 },
+        files: [backflow.record.SourceFile { path: "a.blood", text: "fn main() {\n    let d = make()\n    use(d)\n}\nfn make() {\n    let r = 42\n    r\n}\nfn use(p) {\n    0 / 0\n}\n" }],
+        places,
+        functions: [f("main", 1), f("make", 5), f("use", 9)],
+        kinds: "esesvvxvsevs",
+        at: [0, 1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10],
+        says: [0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0],
+        pool: ["", "42"],
+        trimmed: 0,
+        mixed: false,
+    }
+}
+
+test "a trail goes through the caller and into the call that made the value" {
+    let hops = why(sample(), "p", NONE)
+    assert hops.len() == 3
+    assert hops[0].kind == "in" && hops[0].line == 3
+    assert hops[1].kind == "returned" && hops[1].line == 2 && hops[1].name == "d"
+    assert hops[2].kind == "set" && hops[2].line == 6 && hops[2].name == "r"
+}
+
+test "a loop variable changes on the loop's own line" {
+    let t = sample()
+    t.places.push(place("value", 1, 0, "i"))
+    // Two steps of `main`, and then `i` gets its next value.
+    t.kinds = "esvsv"
+    t.at = [0, 1, 11, 7, 11]
+    t.says = [0, 0, 2, 0, 1]
+    t.pool.push("41")
+    let hops = why(t, "i", NONE)
+    assert hops[0].line == 1 && hops[0].was == "41" && hops[0].text == "42"
+}
+
+test "a trail can start earlier" {
+    let hops = why(sample(), "d", 3)
+    assert hops.len() == 2
+    assert hops[1].line == 6
+}

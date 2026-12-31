@@ -1,0 +1,363 @@
+/// Backflow: a time-travel debugger for Blood. `backflow help` lists the commands.
+namespace backflow
+
+pub const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+    backflow: a time-travel debugger for Blood
+
+      backflow test [NAME]       record a test, or the first one that fails
+      backflow run [ENTRY]       record a program (its arguments go after --)
+      backflow view              step through the recording in your browser
+      backflow why NAME          where a value came from, back through every call
+      backflow show [STEP]       the code, values and calls at a step
+      backflow check             how much of this project can be recorded
+
+    Options
+      --seed N        test: the seed for a test that takes one
+      --only TEXT     test, run: record only files whose path contains TEXT
+      --limit N       test, run: how many events to keep (default 200000, the latest)
+      --timeout SEC   test, run: stop after this long (default 30)
+      --step N        why: look from this step instead of the end
+      --out FILE      view: write the page to FILE instead of opening it
+      --open          test, run: open the page as soon as it's recorded
+      --json          print JSON
+
+    """
+
+struct Options {
+    verb: str
+    names: Vec<str>
+    rest: Vec<str>
+    seed: str
+    only: str
+    out: str
+    limit: u64
+    timeout: u64
+    step: u64
+    json: bool
+    open: bool
+}
+
+pub struct Usage { pub why: str }
+
+priv fn count(s: str, name: str) -> u64 fails { Usage } {
+    (try std.num.parse_u64(s)).ok() ?? { fail Usage { why: "$name takes a whole number, not \"$s\"" } }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options { verb: "", names: [], rest: [], seed: "", only: "", out: "", limit: 200_000, timeout: 30, step: backflow.lex.NONE, json: false, open: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            while i < args.len() {
+                o.rest.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a == "--json" {
+            o.json = true
+            continue
+        }
+        if a == "--open" {
+            o.open = true
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            o.verb = "help"
+            return o
+        }
+        if a == "-V" || a == "--version" {
+            o.verb = "version"
+            return o
+        }
+        if a.starts_with("--") {
+            if i >= args.len() { fail Usage { why: "$a needs a value" } }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--seed" => o.seed = "${count(v, a)?}",
+                "--only" => o.only = move v,
+                "--out" => o.out = move v,
+                "--limit" => o.limit = std.num.max(count(v, a)?, 100),
+                "--timeout" => o.timeout = std.num.max(count(v, a)?, 1),
+                "--step" => o.step = count(v, a)?,
+                _ => fail Usage { why: "there is no option $a" },
+            }
+            continue
+        }
+        if o.verb == "" { o.verb = move a } else { o.names.push(move a) }
+    }
+    o
+}
+
+/// No recording has been made of this project yet.
+@derive(Copy)
+struct Nothing {}
+
+/// The recording was made by a version of Backflow that wrote it differently.
+@derive(Copy)
+struct Old {}
+
+struct Said { text: str }
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn save(p: backflow.project.Project, t: backflow.record.Trace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.home)?
+    std.sys.Fs.write_atomic(std.path.join(p.home, "last.json"), std.bytes.of_str(std.json.encode(t)))?
+}
+
+priv fn load() -> backflow.record.Trace needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, backflow.project.NoProject, Nothing, Old } {
+    let home = backflow.project.home(backflow.project.root(".")?)
+    let .Some(text) = (try std.sys.Fs.read_text(std.path.join(home, "last.json"))).ok() else { fail Nothing {} }
+    let .Some(t) = (try std.json.decode<backflow.record.Trace>(text)).ok() else { fail Old {} }
+    t
+}
+
+/// Why Blood refused to build some of the tests, in its own words.
+priv fn refused(report: std.json.Value) -> str {
+    let out = ""
+    if report.get_view("refusals") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            if one.get_view("why") is .Some(why) { out.push(why.as_str() ?? "") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// The name of the first test that fails, run from the project itself.
+priv fn first_failure(p: backflow.project.Project) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Said } {
+    let out = backflow.agree.call(p.root, ["--json", "test"])?
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { fail Said { text: "${out.stdout}${out.stderr}" } }
+    let passed: u64 = 0
+    if v.get_view("choices") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let .Some(name) = c.get_view("name") else { continue }
+            let .Some(seen) = c.get_view("observation") else { continue }
+            let .Some(stop) = seen.get_view("stop") else { continue }
+            if stop.as_str() == .Some("Complete") { passed += 1 } else { return name.as_str() ?? "" }
+        }
+    }
+    if v.get_view("refusals") is .Some(list) {
+        if list.len() > 0 { fail Said { text: "Blood couldn't build every test, so there's nothing to record yet.\n\n${refused(v)}" } }
+    }
+    if v.get_view("passed") is .Some(n) { passed = n.as_u64() ?? passed }
+    if passed == 0 { fail Said { text: "There are no tests here. Record the program with: backflow run" } }
+    let all = if passed == 1 { "The one test here passes" } else { "All $passed tests pass" }
+    fail Said { text: "$all. To record one anyway: backflow test NAME" }
+}
+
+priv fn record_test(p: backflow.project.Project, a: backflow.agree.Agreed, name: str, o: Options, mut t: backflow.record.Tape) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Said } {
+    let base: Vec<str> = ["--json", "test", "-k", name.clone(), "--engine", "native", "--show-output", "--timeout", "${o.timeout}"]
+    if o.seed.len() > 0 {
+        base.push("--seed")
+        base.push(o.seed.clone())
+    }
+    let exact = base.clone()
+    exact.push("--exact")
+    let tries: Vec<Vec<str>> = [exact, base]
+    let names: Vec<str> = []
+    for args in tries {
+        let out = backflow.agree.call(p.copy, args)?
+        let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { fail Said { text: "${out.stdout}${out.stderr}" } }
+        let .Some(list) = v.get_view("choices") else { continue }
+        if list.len() == 0 { continue }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) {
+                if c.get_view("name") is .Some(n) { names.push(n.as_str() ?? "") }
+            }
+        }
+        if list.len() > 1 { fail Said { text: "Several tests match \"$name\":\n  ${std.text.join(names, "\n  ")}" } }
+        let .Some(c) = list.at_view(0) else { continue }
+        let seen = c.get_view("observation")
+        let .Some(got) = seen else { fail Said { text: "Blood didn't run that test.\n${out.stderr}" } }
+        if got.is_null() { fail Said { text: "Blood didn't run that test.\n${refused(v)}" } }
+        let detail = if got.get_view("detail") is .Some(d) { d.as_str() ?? "" } else { "" }
+        let errs = if got.get_view("stderr") is .Some(d) { d.as_str() ?? "" } else { "" }
+        let stop = if got.get_view("stop") is .Some(d) { d.as_str() ?? "" } else { "" }
+        if stop == "Timeout" {
+            fail Said { text: "$name was still running after ${o.timeout} s, and Blood keeps no output from a test it stops, so there is nothing to show.\nTo record a hang, call the same code from a main and use: backflow run" }
+        }
+        backflow.record.lines(mut t, if stop == "Complete" { errs } else { detail })
+        backflow.record.last_case(mut t, a.plan)
+        return if stop == "Complete" { "ok" } else { stop }
+    }
+    fail Said { text: "No test matches \"$name\". List them with: blood test --list" }
+}
+
+priv fn record_run(p: backflow.project.Project, entry: str, o: Options, mut t: backflow.record.Tape) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Said } {
+    let bin = std.path.join(p.home, "program")
+    let args: Vec<str> = ["build"]
+    if entry.len() > 0 { args.push(entry.clone()) }
+    for a in ["--dev", "-o"] { args.push(a.clone()) }
+    args.push(bin.clone())
+    let built = backflow.agree.call(p.copy, args)?
+    if !(built.status is .Code(0)) { fail Said { text: "Blood couldn't build the program.\n${built.stderr}${built.stdout}" } }
+    backflow.record.run(mut t, bin, o.rest, std.sys.Fs.resolve(".")?, o.timeout)?
+}
+
+/// How much of the project ended up with probes, for the last line of a recording.
+priv fn coverage(a: backflow.agree.Agreed) -> (u64, u64) {
+    let on: u64 = 0
+    let all: u64 = 0
+    for p in a.plan.probes {
+        if p.role != .Step { continue }
+        all += 1
+        if p.look != .Dropped { on += 1 }
+    }
+    (on, all)
+}
+
+priv fn record(o: Options, paint: backflow.report.Paint) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, backflow.project.NoProject, backflow.agree.Broken, backflow.agree.Stuck, Said, Usage } {
+    if o.names.len() > 1 { fail Usage { why: "record one thing at a time" } }
+    let p = backflow.project.read(backflow.project.root(".")?)?
+    if p.skipped.len() > 0 {
+        let first: Vec<str> = []
+        for i in 0..std.num.min(p.skipped.len(), 5) { first.push(p.skipped[i].clone()) }
+        let more = if p.skipped.len() > 5 { " and ${p.skipped.len() - 5} more" } else { "" }
+        say("Not copied, because of their size or because they hold secrets: ${std.text.join(first, ", ")}$more")
+    }
+    let name = if o.names.len() > 0 { o.names[0].clone() } else if o.verb == "test" { first_failure(p)? } else { "" }
+    let a = backflow.agree.settle(p, o.only)?
+    let folders: Vec<str> = []
+    for k in backflow.project.packages(p) { folders.push(k.folder.clone()) }
+    let t = backflow.record.tape(o.limit, folders)
+    let status = if o.verb == "test" { record_test(p, a, name, o, mut t)? } else { record_run(p, name, o, mut t)? }
+    backflow.record.relocate(mut t, a.plan, a.marks)
+    let end = backflow.record.outcome(mut t, a.plan, a.marks, status)
+    let command = if name.contains(" ") { "${o.verb} \"$name\"" } else if name.len() > 0 { "${o.verb} $name" } else { o.verb.clone() }
+    let tr = backflow.record.build(t, a.plan, move end, command, (try std.path.file_name(p.root)).ok() ?? "")
+    if backflow.report.total(tr) == 0 { fail Said { text: "Nothing was recorded. None of this project's code ran, or --only left it out." } }
+    save(p, tr)?
+    if o.json {
+        std.sys.Stdio.write_out("${backflow.report.state_json(tr, backflow.report.at(tr, backflow.lex.NONE))}\n")?
+    } else {
+        if o.verb == "run" { std.sys.Stdio.write_out(backflow.record.printed(t))? }
+        std.sys.Stdio.write_out(backflow.report.summary(tr, paint))?
+        let c = coverage(a)
+        if c.0 < c.1 { std.sys.Stdio.write_out("  ${paint.dim("${c.0} of ${c.1} statements in the project can be recorded.")}\n")? }
+    }
+    if o.open { open(p.home, tr)? }
+    if tr.outcome.kind == "ok" { 0 } else { 1 }
+}
+
+/// Settles the probes without running anything, and says what was left out.
+priv fn survey(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, backflow.project.NoProject, backflow.agree.Broken, backflow.agree.Stuck } {
+    let begun = std.sys.Clock.now()
+    let p = backflow.project.read(backflow.project.root(".")?)?
+    let a = backflow.agree.settle(p, o.only)?
+    let ms = (std.sys.Clock.now() - begun) / 1_000_000
+    let steps = coverage(a)
+    let values: u64 = 0
+    let kept: u64 = 0
+    let opaque: u64 = 0
+    for x in a.plan.probes {
+        if x.role != .Value { continue }
+        values += 1
+        if x.look == .Opaque { opaque += 1 } else if x.look != .Dropped { kept += 1 }
+    }
+    if o.json {
+        std.sys.Stdio.write_out("{\"functions\":${a.plan.funs.len()},\"statements\":${steps.1},\"statements_recorded\":${steps.0},\"values\":$values,\"values_recorded\":$kept,\"values_unprintable\":$opaque,\"rounds\":${a.rounds},\"ms\":$ms}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("${steps.0} of ${steps.1} statements and $kept of $values values can be recorded, in ${a.plan.funs.len()} functions.\n")?
+    if opaque > 0 { std.sys.Stdio.write_out("$opaque values have a type that can't be printed.\n")? }
+    std.sys.Stdio.write_out("Settling this with the compiler took ${a.rounds} rounds and $ms ms.\n")?
+    0
+}
+
+priv fn open(home: str, t: backflow.record.Trace) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = std.path.join(home, "last.html")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(backflow.page.html(t)))?
+    let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
+    cmd.args = [path.clone()]
+    if !((try std.sys.Process.run_status(cmd)).ok() is .Some(_)) { say("Open this file in a browser: $path") }
+}
+
+priv fn act(o: Options, paint: backflow.report.Paint) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, backflow.project.NoProject, backflow.agree.Broken, backflow.agree.Stuck, Said, Usage, Nothing, Old } {
+    match o.verb {
+        "test" | "run" => record(o, paint)?,
+        "check" => survey(o)?,
+        "view" => {
+            let t = load()?
+            if o.out.len() > 0 {
+                std.sys.Fs.write_atomic(o.out, std.bytes.of_str(backflow.page.html(t)))?
+                say("Wrote ${o.out}. It holds the recording and the source it covers.")
+            } else {
+                open(backflow.project.home(backflow.project.root(".")?), t)?
+            }
+            0
+        },
+        "why" => {
+            if o.names.len() != 1 { fail Usage { why: "name one variable: backflow why NAME" } }
+            let t = load()?
+            let all = backflow.trail.why(t, o.names[0], o.step)
+            let x = backflow.trail.index(t)
+            std.sys.Stdio.write_out(if o.json { "${backflow.report.why_json(t, x, o.names[0], all)}\n" } else { backflow.report.why(t, x, o.names[0], all, paint) })?
+            if all.len() == 0 { 1 } else { 0 }
+        },
+        "show" => {
+            let t = load()?
+            let step = if o.names.len() > 0 { count(o.names[0], "show")? } else { o.step }
+            let s = backflow.report.at(t, step)
+            std.sys.Stdio.write_out(if o.json { "${backflow.report.state_json(t, s)}\n" } else { "\n${backflow.report.state(t, s, paint)}" })?
+            0
+        },
+        "version" => {
+            std.sys.Stdio.write_out("backflow $VERSION\n")?
+            0
+        },
+        "" | "help" => {
+            std.sys.Stdio.write_out(USAGE)?
+            0
+        },
+        _ => fail Usage { why: "there is no command \"${o.verb}\"" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let paint = backflow.report.Paint { on: std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR") is .None }
+        try { act(parse(std.os.args())?, paint)? } catch {
+            Usage { why } => {
+                say("backflow: $why. See: backflow help")
+                2
+            },
+            Said { text } => {
+                say(text)
+                1
+            },
+            Nothing { .. } => {
+                say("There's no recording of this project yet. Make one with: backflow test, or backflow run")
+                1
+            },
+            Old { .. } => {
+                say("The last recording was made by another version of Backflow. Make a new one with: backflow test, or backflow run")
+                1
+            },
+            backflow.project.NoProject { from } => {
+                say("There's no package.blood in $from or above it. Run this inside a Blood project.")
+                1
+            },
+            backflow.agree.Broken { report } => {
+                say("The project doesn't compile yet, so there's nothing to record.\n\n$report")
+                1
+            },
+            backflow.agree.Stuck { report } => {
+                say("Backflow couldn't add its probes to this project. That's a bug in Backflow, and this is what Blood said:\n\n$report")
+                3
+            },
+            std.sys.IoError { path, kind } => {
+                say("backflow: $path: ${std.text.show(kind)}")
+                1
+            },
+        }
+    }
+}

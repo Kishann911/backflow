@@ -1,0 +1,984 @@
+/// Decides where recording probes go in a Blood file, and writes the file out again with them in place.
+///
+/// Every probe can be switched off on its own. `backflow.agree` asks the compiler about the result and switches off
+/// whatever it refuses, so this file is free to guess.
+namespace backflow.weave
+
+@derive(Copy, Eq, std.Show)
+pub enum Role {
+    /// The start of a function or test. Its exit comes from a `defer`.
+    Enter
+    /// A statement is about to run.
+    Step
+    /// A one-expression `match` arm, given braces so that it can hold a step.
+    Arm
+    /// A variable's value.
+    Value
+    /// The value a function's last expression returns.
+    Ret
+    /// The value of a `return` statement.
+    Give
+    /// `std.Show` added to one of the project's own types.
+    Derive
+    /// One field of such a type, printed by the runtime because its own type has no `Show`. Off until it's needed.
+    Field
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Look {
+    /// Not known yet: the probe asks the compiler for the variable's type.
+    Ask
+    Show
+    Items
+    /// A list of strings, printed with quotes.
+    Texts
+    Bytes
+    Text
+    /// Present, but it can't be printed.
+    Opaque
+    /// Its name suggests a password or a key.
+    Hidden
+    Dropped
+}
+
+pub struct Probe {
+    pub role: Role
+    pub file: u64
+    pub line: u64
+    /// Index into `Plan.funs`, or `backflow.lex.NONE`.
+    pub fun: u64
+    pub name: str
+    pub look: Look
+    pub ty: str
+    /// A probe that must be on for this one to be legal, or `backflow.lex.NONE`.
+    pub parent: u64
+}
+
+pub struct Fun {
+    pub name: str
+    pub file: u64
+    pub line: u64
+    /// The line of its closing brace.
+    pub end: u64
+    pub is_test: bool
+    /// How often the compiler refused something here that wasn't a probe itself.
+    pub strikes: u64
+}
+
+pub struct Edit {
+    pub at: u64
+    /// Bytes of the original this replaces.
+    pub eat: u64
+    pub probe: u64
+    pub part: u64
+    pub ty: str
+}
+
+pub struct File {
+    /// Relative to the project's root.
+    pub path: str
+    pub source: str
+    pub pkg: str
+    pub edits: Vec<Edit>
+}
+
+pub struct Plan {
+    pub files: Vec<File>
+    pub probes: Vec<Probe>
+    pub funs: Vec<Fun>
+}
+
+struct Weaver {
+    file: u64
+    ns: str
+    fun: u64
+    ret: str
+    parent: u64
+    probes: Vec<Probe>
+    funs: Vec<Fun>
+    edits: Vec<Edit>
+    scopes: Vec<Vec<str>>
+    touch: Vec<str>
+}
+
+const NONE: u64 = 0xFFFF_FFFF
+
+/// Methods that can't change the value they're called on, so there's nothing new to record after them.
+const PURE: [str; 52] = ["len", "is_empty", "contains", "starts_with", "ends_with", "byte", "get", "get_view", "get_cloned", "lookup", "view_of", "to_str", "to_owned", "clone", "trim", "split", "lines", "chars", "is_some", "is_none", "is_ok", "is_err", "to_u64", "to_i64", "to_u32", "to_i32", "to_u16", "to_u8", "to_f64", "to_f32", "to_vec", "cmp", "eq", "find", "find_from", "find_index", "replace", "keys_view", "values_view", "items_view", "for_each", "map", "filter", "fold", "any", "all", "count", "as_str", "as_u64", "view", "share", "slice"]
+
+const SECRET: [str; 9] = ["password", "passwd", "passphrase", "secret", "api_key", "apikey", "private_key", "credential", "access_token"]
+
+const JOINS_LEFT: [str; 29] = ["=", "+", "-", "*", "/", "%", "&&", "||", "??", ",", "->", "=>", "|", "&", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", ".", "..", ":"]
+
+const JOINS_RIGHT: [str; 16] = ["|", "&", "^", "<<", ">>", "&&", "||", "??", "==", "!=", "+", "*", "/", "%", "<=", ">="]
+
+const ASSIGNS: [str; 9] = ["=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^="]
+
+const NOT_NAMES: [str; 28] = ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "bool", "str", "mut", "move", "view", "is", "if", "in", "true", "false", "let", "for", "else", "match", "as", "ref"]
+
+priv fn one_of(s: str, t: backflow.lex.Tok, words: [str]) -> bool {
+    for w in words {
+        if backflow.lex.is(s, t, w) { return true }
+    }
+    false
+}
+
+priv fn is(s: str, t: [backflow.lex.Tok], i: u64, w: str) -> bool { i < t.len() && backflow.lex.is(s, t[i], w) }
+
+/// The first token at or after `i` that isn't a line break, or `end`.
+priv fn next(t: [backflow.lex.Tok], i: u64, end: u64) -> u64 {
+    let k = i
+    while k < end && t[k].kind == .Line { k += 1 }
+    k
+}
+
+/// Past the token at `i`, or past the whole group if it opens one.
+priv fn hop(t: [backflow.lex.Tok], i: u64) -> u64 {
+    let m = t[i].mate
+    if m != NONE && m > i { m + 1 } else { i + 1 }
+}
+
+priv fn starts_lower(s: str, t: backflow.lex.Tok) -> bool {
+    let b = s.byte(t.start)
+    t.kind == .Word && ((b >= 'a' && b <= 'z') || b == '_')
+}
+
+/// Whether the line break at `i` sits inside a statement and doesn't end it.
+priv fn glued(s: str, t: [backflow.lex.Tok], i: u64, end: u64) -> bool {
+    let n = next(t, i, end)
+    if n >= end { return false }
+    if i > 0 {
+        let p = t[i - 1]
+        if p.kind == .Punct && one_of(s, p, JOINS_LEFT) { return true }
+        if p.kind == .Word && (backflow.lex.is(s, p, "else") || backflow.lex.is(s, p, "in")) { return true }
+    }
+    let q = t[n]
+    if q.kind == .Punct {
+        if backflow.lex.is(s, q, ".") { return n + 1 < end && starts_lower(s, t[n + 1]) }
+        // The body of an `if` whose condition took several lines.
+        if backflow.lex.is(s, q, "{") { return true }
+        return one_of(s, q, JOINS_RIGHT)
+    }
+    q.kind == .Word && (backflow.lex.is(s, q, "else") || backflow.lex.is(s, q, "catch"))
+}
+
+/// One past the last token of the statement that starts at `i`. An arm also ends at a comma.
+priv fn stmt_end(s: str, t: [backflow.lex.Tok], i: u64, end: u64, arm: bool) -> u64 {
+    let k = i
+    while k < end {
+        if t[k].kind == .Line {
+            if !glued(s, t, k, end) { return k }
+            k = next(t, k, end)
+            continue
+        }
+        if is(s, t, k, ";") || (arm && is(s, t, k, ",")) { return k }
+        k = hop(t, k)
+    }
+    end
+}
+
+/// The `{` that opens the body of an `if`, `while`, `for` or `match`, looking from its header.
+priv fn header(s: str, t: [backflow.lex.Tok], from: u64, end: u64) -> u64 {
+    let k = from
+    while k < end {
+        let q = t[k]
+        if q.kind == .Line {
+            if !glued(s, t, k, end) { return NONE }
+            k += 1
+            continue
+        }
+        if q.kind == .Punct {
+            if backflow.lex.is(s, q, "{") {
+                if q.mate == NONE { return NONE }
+                let after = q.mate + 1
+                // `if e is .Note { tag, .. } {`: these braces belong to the pattern.
+                if after < end && (is(s, t, after, "{") || is(s, t, after, "&&") || is(s, t, after, "||")) {
+                    k = after
+                    continue
+                }
+                return k
+            }
+            if backflow.lex.is(s, q, ")") || backflow.lex.is(s, q, "]") || backflow.lex.is(s, q, "}") || backflow.lex.is(s, q, "=>") { return NONE }
+        }
+        k = hop(t, k)
+    }
+    NONE
+}
+
+/// The `=>` of a closure whose brace is at `open`, or `NONE` if it isn't a closure.
+priv fn arrow(s: str, t: [backflow.lex.Tok], open: u64) -> u64 {
+    let k = open + 1
+    let end = t[open].mate
+    while k < end {
+        if t[k].kind == .Line || is(s, t, k, "{") { return NONE }
+        if is(s, t, k, "=>") { return k }
+        k = hop(t, k)
+    }
+    NONE
+}
+
+/// The variables a pattern binds.
+priv fn bound(s: str, t: [backflow.lex.Tok], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to {
+        let q = t[i]
+        if !starts_lower(s, q) || s.byte(q.start) == '_' || one_of(s, q, NOT_NAMES) { continue }
+        if i > from && is(s, t, i - 1, ".") { continue }
+        if i + 1 < to && (is(s, t, i + 1, ":") || is(s, t, i + 1, "(") || is(s, t, i + 1, ".") || is(s, t, i + 1, "{")) { continue }
+        out.push(backflow.lex.text(s, q))
+    }
+    out
+}
+
+/// The variables bound by `is` patterns in a condition.
+priv fn bound_by_is(s: str, t: [backflow.lex.Tok], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < to {
+        if !is(s, t, i, "is") {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        while k < to && !is(s, t, k, "&&") && !is(s, t, k, "||") { k = hop(t, k) }
+        for n in bound(s, t, i + 1, std.num.min(k, to)) { out.push(n.clone()) }
+        i = k
+    }
+    out
+}
+
+/// Names written as `name: Type` directly inside the parentheses that open at `open`.
+priv fn params(s: str, t: [backflow.lex.Tok], open: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let k = open + 1
+    while k < t[open].mate {
+        let q = t[k]
+        if starts_lower(s, q) && s.byte(q.start) != '_' && is(s, t, k + 1, ":") {
+            let p = t[k - 1]
+            if p.kind == .Line || one_of(s, p, ["(", ",", "mut", "move"]) { out.push(backflow.lex.text(s, q)) }
+        }
+        k = hop(t, k)
+    }
+    out
+}
+
+priv fn secret(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for w in SECRET {
+        if low.contains(w) { return true }
+    }
+    false
+}
+
+priv fn probe(mut w: Weaver, role: Role, line: u64, name: str) -> u64 {
+    let look: Look = if role == .Value && secret(name) { .Hidden } else if role == .Value { .Ask } else { .Show }
+    let ty = ""
+    if role == .Ret || role == .Give {
+        // The return type is written down, so there's no need to ask.
+        ty = w.ret.clone()
+        look = look_for(ty)
+        if look == .Dropped { look = .Show }
+    }
+    w.probes.push(Probe { role, file: w.file, line, fun: w.fun, name: name.clone(), look, ty: move ty, parent: w.parent })
+    w.probes.len() - 1
+}
+
+priv fn edit(mut w: Weaver, at: u64, id: u64, part: u64, eat: u64, ty: str) {
+    w.edits.push(Edit { at, eat, probe: id, part, ty: ty.clone() })
+}
+
+priv fn value(mut w: Weaver, at: u64, line: u64, name: str) {
+    let id = probe(mut w, .Value, line, name)
+    edit(mut w, at, id, 0, 0, "")
+}
+
+priv fn known(w: Weaver, name: str) -> bool {
+    for scope in w.scopes {
+        for n in scope {
+            if n == name { return true }
+        }
+    }
+    false
+}
+
+priv fn touch(mut w: Weaver, name: str) {
+    for n in w.touch {
+        if n == name { return }
+    }
+    w.touch.push(name.clone())
+}
+
+/// Remembers the variable at `i` if this use of it could change it.
+priv fn note(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64) {
+    if !starts_lower(s, t[i]) || (i > 0 && is(s, t, i - 1, ".")) { return }
+    let name = backflow.lex.text(s, t[i])
+    if !known(w, name) { return }
+    if i > 0 && is(s, t, i - 1, "mut") {
+        touch(mut w, name)
+        return
+    }
+    let k = i + 1
+    while k < t.len() {
+        if t[k].kind == .Punct && one_of(s, t[k], ASSIGNS) {
+            touch(mut w, name)
+            return
+        }
+        if is(s, t, k, "[") && t[k].mate != NONE {
+            k = t[k].mate + 1
+            continue
+        }
+        if is(s, t, k, ".") && k + 1 < t.len() {
+            if t[k + 1].kind == .Word && (is(s, t, k + 2, "(") || is(s, t, k + 2, "{")) {
+                if !one_of(s, t[k + 1], PURE) { touch(mut w, name) }
+                return
+            }
+            k += 2
+            continue
+        }
+        return
+    }
+}
+
+priv fn block(s: str, t: [backflow.lex.Tok], mut w: Weaver, open: u64, close: u64, unit: bool, names: Vec<str>, give: bool) {
+    if close == NONE || close <= open { return }
+    w.scopes.push(names.clone())
+    for n in names { value(mut w, t[open].end, t[open].line, n) }
+    let i = next(t, open + 1, close)
+    while i < close {
+        let e = stmt_end(s, t, i, close, false)
+        if e == i {
+            i = next(t, i + 1, close)
+            continue
+        }
+        let after = next(t, if is(s, t, e, ";") { e + 1 } else { e }, close)
+        statement(s, t, mut w, i, e, after >= close && !unit, give)
+        i = after
+    }
+    let _ = (try w.scopes.pop()).ok()
+}
+
+/// `tail` says the statement's value is the block's value, so nothing may follow it.
+priv fn statement(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64, e: u64, tail: bool, give: bool) {
+    let saved = std.mem.take(mut w.touch)
+    let line = t[i].line
+    let step = probe(mut w, .Step, line, "")
+    edit(mut w, t[i].start, step, 0, 0, "")
+    let leaves = one_of(s, t[i], ["return", "break", "continue", "fail"])
+    let ret = w.ret.clone()
+    let back = NONE
+    if ret.len() > 0 && !(is(s, t, i, "defer") || is(s, t, i, "errdefer")) {
+        if is(s, t, i, "return") && e > i + 1 {
+            back = probe(mut w, .Give, line, "")
+            edit(mut w, t[i].start, back, 0, 6, ret)
+        } else if tail && give && !leaves {
+            back = probe(mut w, .Ret, line, "")
+            edit(mut w, t[i].start, back, 0, 0, ret)
+        }
+    }
+    walk(s, t, mut w, i, e, !tail)
+    let names: Vec<str> = []
+    let assigns = false
+    if is(s, t, i, "let") {
+        let k = i + 1
+        while k < e && !is(s, t, k, "=") && !is(s, t, k, ":") { k = hop(t, k) }
+        names = bound(s, t, i + 1, k)
+        let depth = w.scopes.len()
+        if depth > 0 {
+            for n in names { w.scopes[depth - 1].push(n.clone()) }
+        }
+    } else {
+        let k = i
+        while k < e {
+            if t[k].kind == .Punct && one_of(s, t[k], ASSIGNS) { assigns = true }
+            k = hop(t, k)
+        }
+    }
+    if back != NONE { edit(mut w, t[e - 1].end, back, 1, 0, "") }
+    if !leaves && (!tail || assigns || one_of(s, t[i], ["for", "while", "assert"])) {
+        for n in names { value(mut w, t[e - 1].end, line, n) }
+        for n in std.mem.take(mut w.touch) {
+            if !names.contains(n) { value(mut w, t[e - 1].end, line, n) }
+        }
+    }
+    w.touch = move saved
+}
+
+/// Runs `block` with `return` meaning "leave the closure", which isn't recorded.
+priv fn closure_block(s: str, t: [backflow.lex.Tok], mut w: Weaver, open: u64, close: u64, names: Vec<str>) {
+    let ret = std.mem.take(mut w.ret)
+    block(s, t, mut w, open, close, false, names, false)
+    w.ret = move ret
+}
+
+/// Finds the blocks nested in the tokens `i..e` and probes them. `unit` says that a control statement starting at
+/// `i` has no value that anyone uses.
+priv fn walk(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64, e: u64, unit: bool) {
+    let j = i
+    // True while `else` branches of the statement that began at `i` are still to come.
+    let chain = true
+    while j < e {
+        let q = t[j]
+        let dotted = j > 0 && is(s, t, j - 1, ".")
+        if q.kind == .Word && !dotted {
+            if one_of(s, q, ["defer", "errdefer"]) { return }
+            if one_of(s, q, ["if", "while"]) {
+                let b = header(s, t, j + 1, e)
+                if b != NONE {
+                    let u = backflow.lex.is(s, q, "while") || (unit && chain && (j == i || is(s, t, j - 1, "else")))
+                    for k in (j + 1)..b { note(s, t, mut w, k) }
+                    block(s, t, mut w, b, t[b].mate, u, bound_by_is(s, t, j + 1, b), false)
+                    j = t[b].mate + 1
+                    let n = next(t, j, e)
+                    if is(s, t, n, "else") && n < e {
+                        j = next(t, n + 1, e)
+                        if is(s, t, j, "{") && t[j].mate != NONE {
+                            block(s, t, mut w, j, t[j].mate, u, [], false)
+                            j = t[j].mate + 1
+                            chain = false
+                        }
+                    } else {
+                        chain = false
+                    }
+                    continue
+                }
+            }
+            if backflow.lex.is(s, q, "for") {
+                let k = j + 1
+                while k < e && !is(s, t, k, "in") && t[k].kind != .Line { k = hop(t, k) }
+                if is(s, t, k, "in") {
+                    let b = header(s, t, k + 1, e)
+                    if b != NONE {
+                        for m in (k + 1)..b { note(s, t, mut w, m) }
+                        block(s, t, mut w, b, t[b].mate, true, bound(s, t, j + 1, k), false)
+                        j = t[b].mate + 1
+                        continue
+                    }
+                }
+            }
+            if backflow.lex.is(s, q, "loop") {
+                let b = j + 1
+                let names: Vec<str> = []
+                if is(s, t, b, "(") && t[b].mate != NONE {
+                    names = params(s, t, b)
+                    b = t[b].mate + 1
+                }
+                if is(s, t, b, "{") && t[b].mate != NONE {
+                    block(s, t, mut w, b, t[b].mate, true, names, false)
+                    j = t[b].mate + 1
+                    continue
+                }
+            }
+            if backflow.lex.is(s, q, "match") {
+                let b = header(s, t, j + 1, e)
+                if b != NONE {
+                    for k in (j + 1)..b { note(s, t, mut w, k) }
+                    arms(s, t, mut w, b, unit && j == i)
+                    j = t[b].mate + 1
+                    continue
+                }
+            }
+            if j + 1 < e && is(s, t, j + 1, "{") && t[j + 1].mate != NONE {
+                let b = j + 1
+                if backflow.lex.is(s, q, "catch") {
+                    arms(s, t, mut w, b, false)
+                    j = t[b].mate + 1
+                    continue
+                }
+                if backflow.lex.is(s, q, "try") || backflow.lex.is(s, q, "else") {
+                    block(s, t, mut w, b, t[b].mate, false, [], false)
+                    j = t[b].mate + 1
+                    continue
+                }
+                if backflow.lex.is(s, q, "provide") {
+                    let body = next(t, t[b].mate + 1, e)
+                    if is(s, t, body, "{") && body < e && t[body].mate != NONE {
+                        block(s, t, mut w, body, t[body].mate, unit && j == i, [], false)
+                        j = t[body].mate + 1
+                        continue
+                    }
+                }
+                // Tasks run side by side, and their steps would land in each other's story.
+                if one_of(s, q, ["race", "all", "fork", "spawn"]) {
+                    j = t[b].mate + 1
+                    continue
+                }
+            }
+            note(s, t, mut w, j)
+        }
+        if q.kind == .Punct && q.mate != NONE && q.mate > j && backflow.lex.is(s, q, "{") {
+            let a = arrow(s, t, j)
+            let lines = false
+            for k in j..q.mate {
+                if t[k].kind == .Line { lines = true }
+            }
+            let called = j > 0 && is(s, t, j - 1, ")")
+            if a != NONE || called {
+                if lines {
+                    let from = if a != NONE { a } else { j }
+                    let names: Vec<str> = if a != NONE { bound(s, t, j + 1, a) } else { [] }
+                    closure_block(s, t, mut w, from, q.mate, names)
+                } else {
+                    for k in j..q.mate { note(s, t, mut w, k) }
+                }
+                j = q.mate + 1
+                continue
+            }
+            if j > 0 && t[j - 1].kind == .Punct && one_of(s, t[j - 1], ["=", "=>", "(", ",", "??", "&&", "||"]) {
+                block(s, t, mut w, j, q.mate, false, [], false)
+                j = q.mate + 1
+                continue
+            }
+        }
+        j += 1
+    }
+}
+
+/// The arms of a `match` or `catch` whose brace is at `b`.
+priv fn arms(s: str, t: [backflow.lex.Tok], mut w: Weaver, b: u64, unit: bool) {
+    let close = t[b].mate
+    let i = next(t, b + 1, close)
+    while i < close {
+        let a = i
+        let guard = NONE
+        while a < close && !is(s, t, a, "=>") {
+            if guard == NONE && is(s, t, a, "if") { guard = a }
+            a = hop(t, a)
+        }
+        if a >= close { return }
+        let names = bound(s, t, i, if guard != NONE { guard } else { a })
+        let x = next(t, a + 1, close)
+        if x >= close { return }
+        let end = NONE
+        if is(s, t, x, "{") && t[x].mate != NONE && arrow(s, t, x) == NONE {
+            let m = t[x].mate + 1
+            if m >= close || t[m].kind == .Line || is(s, t, m, ",") {
+                block(s, t, mut w, x, t[x].mate, unit, names, false)
+                end = m
+            }
+        }
+        if end == NONE {
+            end = stmt_end(s, t, x, close, true)
+            if end <= x { return }
+            if end - x > 2 {
+                let id = probe(mut w, .Arm, t[x].line, "")
+                edit(mut w, t[x].start, id, 0, 0, "")
+                let outer = w.parent
+                w.parent = id
+                w.scopes.push(names.clone())
+                for n in names { value(mut w, t[x].start, t[x].line, n) }
+                walk(s, t, mut w, x, end, false)
+                let _ = (try w.scopes.pop()).ok()
+                w.parent = outer
+                edit(mut w, t[end - 1].end, id, 1, 0, "")
+            }
+        }
+        i = end
+        while i < close && (t[i].kind == .Line || is(s, t, i, ",")) { i += 1 }
+    }
+}
+
+/// Whether an attribute containing `word` sits just above the item that starts at `i`.
+priv fn attributed(s: str, t: [backflow.lex.Tok], i: u64, word: str) -> bool {
+    let k = i
+    let seen: u64 = 0
+    while k > 0 && seen < 200 {
+        k -= 1
+        seen += 1
+        if is(s, t, k, "}") || is(s, t, k, "{") { return false }
+        if is(s, t, k, word) { return true }
+    }
+    false
+}
+
+/// The start of the item whose keyword is at `i`, before `pub`, `priv` and `linear`.
+priv fn item_start(s: str, t: [backflow.lex.Tok], i: u64) -> u64 {
+    let k = i
+    while k > 0 && one_of(s, t[k - 1], ["pub", "priv", "linear", "shareable"]) { k -= 1 }
+    k
+}
+
+/// Adds `std.Show` to the type declared at `i`, if it doesn't have it.
+priv fn show_for(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64, has_show: Vec<str>) {
+    let name = backflow.lex.text(s, t[i + 1])
+    if has_show.contains(name) { return }
+    let from = item_start(s, t, i)
+    // Attributes above the item, nearest first.
+    let k = from
+    let derive = NONE
+    while k > 0 {
+        let p = k - 1
+        while p > 0 && t[p].kind == .Line { p -= 1 }
+        if is(s, t, p, ")") && t[p].mate != NONE {
+            let o = t[p].mate
+            let head = o
+            while head > 0 && !is(s, t, head, "@") && t[head].kind != .Line { head -= 1 }
+            if !is(s, t, head, "@") { break }
+            if is(s, t, head + 1, "derive") {
+                derive = o
+                for m in o..p {
+                    if is(s, t, m, "Show") { return }
+                }
+            }
+            k = head
+            continue
+        }
+        break
+    }
+    let outer = w.fun
+    w.fun = NONE
+    let id = probe(mut w, .Derive, t[i].line, name)
+    if derive != NONE { edit(mut w, t[derive].end, id, 1, 0, "") } else { edit(mut w, t[from].start, id, 0, 0, "") }
+    let b = i + 2
+    while b < t.len() && t[b].kind != .Line && !is(s, t, b, "{") { b += 1 }
+    if is(s, t, b, "{") && t[b].mate != NONE { fields(s, t, mut w, b, id) }
+    w.fun = outer
+}
+
+/// Notes where each named field in the braces at `open` starts, in case it needs a printer of its own.
+priv fn fields(s: str, t: [backflow.lex.Tok], mut w: Weaver, open: u64, owner: u64) {
+    let i = open + 1
+    while i < t[open].mate {
+        if is(s, t, i, "{") && t[i].mate != NONE {
+            // The fields of an enum's variant.
+            fields(s, t, mut w, i, owner)
+            i = t[i].mate + 1
+            continue
+        }
+        let first = is(s, t, i - 1, "{") || is(s, t, i - 1, ",") || t[i - 1].kind == .Line || one_of(s, t[i - 1], ["pub", "priv"])
+        if first && t[i].kind == .Word && is(s, t, i + 1, ":") {
+            let e = i + 2
+            while e < t[open].mate && t[e].kind != .Line && !is(s, t, e, ",") && !is(s, t, e, "=") { e = hop(t, e) }
+            let at = i
+            while one_of(s, t[at - 1], ["pub", "priv"]) { at -= 1 }
+            let name = backflow.lex.text(s, t[i])
+            let id = probe(mut w, .Field, t[i].line, name)
+            let ty: str = if e > i + 2 { s[t[i + 2].start..t[e - 1].end].clone() } else { "" }
+            w.probes[id].parent = owner
+            w.probes[id].look = if secret(name) { .Hidden } else if ty == "Bytes" || ty == "std.bytes.Bytes" { .Bytes } else { .Dropped }
+            // The attribute takes a plain function, so each field has one, at the end of the file.
+            edit(mut w, t[at].start, id, 0, 0, w.ns)
+            edit(mut w, s.len(), id, 1, 0, ty)
+            w.probes[id].ty = move ty
+            i = e
+            continue
+        }
+        i = hop(t, i)
+    }
+}
+
+/// Handles the `fn` at `i`. Returns where to go on reading.
+priv fn function(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64) -> u64 {
+    let p = i + 1
+    while p < t.len() && !is(s, t, p, "(") && !is(s, t, p, "{") && t[p].kind != .Line { p += 1 }
+    if !is(s, t, p, "(") || t[p].mate == NONE { return i + 1 }
+    let name_end = i + 1
+    while name_end < p && !is(s, t, name_end, "<") { name_end += 1 }
+    if name_end == i + 1 { return i + 1 }
+    let k = t[p].mate + 1
+    let ret = ""
+    let clauses: [str; 7] = ["needs", "fails", "requires", "ensures", "from", "where", "uses"]
+    if is(s, t, k, "->") {
+        let from = k + 1
+        k = from
+        while k < t.len() && !is(s, t, k, "{") && t[k].kind != .Line && !is(s, t, k, ";") && !(t[k].kind == .Word && one_of(s, t[k], clauses)) { k = hop(t, k) }
+        if k > from { ret = s[t[from].start..t[k - 1].end].clone() }
+    }
+    while k < t.len() {
+        if t[k].kind == .Line {
+            let n = next(t, k, t.len())
+            if n < t.len() && t[n].kind == .Word && one_of(s, t[n], clauses) {
+                k = n
+                continue
+            }
+            return k
+        }
+        if is(s, t, k, ";") || is(s, t, k, "}") { return k }
+        if t[k].kind == .Word && one_of(s, t[k], clauses) {
+            if is(s, t, k + 1, "{") && t[k + 1].mate != NONE { k = t[k + 1].mate + 1 } else { k += 1 }
+            continue
+        }
+        if is(s, t, k, "{") { break }
+        k = hop(t, k)
+    }
+    if k >= t.len() || t[k].mate == NONE { return i + 1 }
+    let close = t[k].mate
+    // A budget counts steps and allocations, and probes would spend it.
+    if attributed(s, t, i, "budget") || attributed(s, t, i, "intrinsic") { return close + 1 }
+    let short = s[t[i + 1].start..t[name_end - 1].end].clone()
+    body(s, t, mut w, k, "${w.ns}.$short", t[i].line, false, params(s, t, p), ret)
+    close + 1
+}
+
+priv fn body(s: str, t: [backflow.lex.Tok], mut w: Weaver, open: u64, name: str, line: u64, is_test: bool, names: Vec<str>, ret: str) {
+    w.funs.push(Fun { name: name.clone(), file: w.file, line, end: t[t[open].mate].line, is_test, strikes: 0 })
+    w.fun = w.funs.len() - 1
+    w.ret = if ret == "()" || ret.contains("view ") || ret.starts_with("[") && !ret.contains(";") { "" } else { ret.clone() }
+    let id = probe(mut w, .Enter, line, "")
+    edit(mut w, t[open].end, id, 0, 0, "")
+    block(s, t, mut w, open, t[open].mate, ret.len() == 0, names, true)
+    w.fun = NONE
+}
+
+/// Types that already implement `Show` by hand, anywhere in the project.
+pub fn shown(sources: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sources {
+        let from: u64 = 0
+        while (try s.find_from("Show for ", from)).ok() is .Some(at) {
+            let a = at + 9
+            let b = a
+            while b < s.len() && (backflow.lex.is_word(s.byte(b)) || s.byte(b) == '.') { b += 1 }
+            let path = s[a..b].clone()
+            let parts = path.split(".")
+            if parts.len() > 0 { out.push(parts[parts.len() - 1].clone()) }
+            from = b
+        }
+    }
+    out
+}
+
+/// Adds one file to the plan.
+pub fn add(mut plan: Plan, path: str, move source: str, pkg: str, has_show: Vec<str>, probes: bool) {
+    let index = plan.files.len()
+    let w = Weaver { file: index, ns: pkg.clone(), fun: NONE, ret: "", parent: NONE, probes: std.mem.take(mut plan.probes), funs: std.mem.take(mut plan.funs), edits: [], scopes: [], touch: [] }
+    if probes {
+        let t = backflow.lex.tokens(source)
+        let i: u64 = 0
+        while i < t.len() {
+            let q = t[i]
+            if q.kind != .Word || (i > 0 && is(source, t, i - 1, ".")) {
+                i += 1
+                continue
+            }
+            if backflow.lex.is(source, q, "namespace") && i + 1 < t.len() {
+                let e = i + 1
+                while e < t.len() && t[e].kind != .Line && !is(source, t, e, ";") { e += 1 }
+                w.ns = source[t[i + 1].start..t[e - 1].end].clone()
+                i = e
+                continue
+            }
+            if (backflow.lex.is(source, q, "struct") || backflow.lex.is(source, q, "enum")) && i + 1 < t.len() && t[i + 1].kind == .Word {
+                show_for(source, t, mut w, i, has_show)
+                i += 2
+                continue
+            }
+            if backflow.lex.is(source, q, "fn") && i + 1 < t.len() && t[i + 1].kind == .Word {
+                i = function(source, t, mut w, i)
+                continue
+            }
+            if backflow.lex.is(source, q, "test") && i + 1 < t.len() && t[i + 1].kind == .Text {
+                let b = i + 2
+                let names: Vec<str> = []
+                if is(source, t, b, "(") && t[b].mate != NONE {
+                    names = params(source, t, b)
+                    b = t[b].mate + 1
+                }
+                if is(source, t, b, "{") && t[b].mate != NONE {
+                    let title = source[(t[i + 1].start + 1)..(t[i + 1].end - 1)].clone()
+                    if !attributed(source, t, i, "budget") { body(source, t, mut w, b, "${w.ns}.$title", q.line, true, names, "") }
+                    i = t[b].mate + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    // Edits at one place keep the order they were made in, and `sort_by` alone doesn't promise that.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..w.edits.len() { order.push((w.edits[i].at, i)) }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let edits: Vec<Edit> = []
+    for o in order {
+        let x = w.edits[o.1]
+        edits.push(Edit { at: x.at, eat: x.eat, probe: x.probe, part: x.part, ty: x.ty.clone() })
+    }
+    plan.probes = std.mem.take(mut w.probes)
+    plan.funs = std.mem.take(mut w.funs)
+    plan.files.push(File { path: path.clone(), source: move source, pkg: pkg.clone(), edits: move edits })
+}
+
+pub fn on(plan: Plan, id: u64) -> bool {
+    let p = plan.probes[id]
+    if p.look == .Dropped { return false }
+    p.parent == NONE || on(plan, p.parent)
+}
+
+/// The printer that suits a type.
+pub fn look_for(ty: str) -> Look {
+    let bare = ty.clone()
+    if bare.starts_with("view ") { bare = bare[5..bare.len()].clone() }
+    if bare == "()" || bare.starts_with("fn(") { return .Dropped }
+    if bare == "str" { return .Text }
+    if bare == "std.bytes.Bytes" || bare == "Bytes" || bare == "std.Vec<u8>" || bare == "Vec<u8>" || bare == "[u8]" || bare.starts_with("[u8;") { return .Bytes }
+    if bare == "std.Vec<str>" || bare == "Vec<str>" || bare == "[str]" || bare.starts_with("[str;") { return .Texts }
+    if bare.starts_with("std.Vec<") || bare.starts_with("Vec<") || bare.starts_with("[") { return .Items }
+    .Show
+}
+
+/// What an edit writes. `Mark` says which probe owns each line.
+priv fn code(plan: Plan, x: Edit, rt: str) -> str {
+    let p = plan.probes[x.probe]
+    let id = x.probe
+    let print: str = match p.look {
+        .Ask => "t",
+        .Show => "v",
+        .Items => "s",
+        .Texts => "w",
+        .Bytes => if p.ty.ends_with("Bytes") { "y" } else { "b" },
+        .Text => "q",
+        .Opaque | .Hidden | .Dropped => "o",
+    }
+    match p.role {
+        .Enter => "\n$rt.e($id)\ndefer { $rt.x($id) }\n",
+        .Step => "\n$rt.l($id)\n",
+        .Arm => if x.part == 0 { "{\n$rt.l($id)\n" } else { "\n}" },
+        .Value => if print == "o" { "\n$rt.o($id)\n" } else if print == "t" { "\n$rt.t(${p.name})\n" } else { "\n$rt.$print($id, ${p.name})\n" },
+        .Ret | .Give => {
+            if x.part == 0 { return "\nlet backflow_ret: ${x.ty} =" }
+            let last: str = if p.role == .Give { "return backflow_ret" } else { "backflow_ret" }
+            if print == "o" { "\n$rt.o($id)\n$last" } else { "\n$rt.$print($id, backflow_ret)\n$last" }
+        },
+        .Field => {
+            if p.look == .Bytes { return if x.part == 0 { "@std.Show(show: $rt.raw) " } else { "" } }
+            if x.part == 0 { return "@std.Show(show: ${x.ty}.backflow_field_$id) " }
+            "\nfn backflow_field_$id(x: ${x.ty}, mut s: str) { s.push(\"...\") }\n"
+        },
+        .Derive => if x.part == 1 { "std.Show, " } else { "@derive(std.Show)\n" },
+    }
+}
+
+/// Which line of the original, and which probe, a line of the written file came from.
+@derive(Copy)
+pub struct Mark {
+    pub line: u64
+    /// `backflow.lex.NONE` when the line is only the author's.
+    pub probe: u64
+}
+
+pub struct Written {
+    pub text: str
+    pub marks: Vec<Mark>
+}
+
+pub fn write(plan: Plan, file: u64, probes: bool) -> Written {
+    let f = plan.files[file]
+    let rt = "${f.pkg}.backflow_rt"
+    let out = std.bytes.Bytes.with_capacity(f.source.len() * 2)
+    let marks: Vec<Mark> = [Mark { line: 1, probe: NONE }]
+    let line: u64 = 1
+    let at: u64 = 0
+    for x in f.edits {
+        if !probes || !on(plan, x.probe) || x.at < at { continue }
+        for i in at..x.at {
+            let b = f.source.byte(i)
+            out.push_byte(b)
+            if b == '\n' {
+                line += 1
+                marks.push(Mark { line, probe: NONE })
+            }
+        }
+        let add = code(plan, x, rt)
+        for i in 0..add.len() {
+            let b = add.byte(i)
+            out.push_byte(b)
+            if b == '\n' { marks.push(Mark { line, probe: NONE }) } else { marks[marks.len() - 1] = Mark { line, probe: x.probe } }
+        }
+        at = x.at + x.eat
+    }
+    for i in at..f.source.len() {
+        let b = f.source.byte(i)
+        out.push_byte(b)
+        if b == '\n' {
+            line += 1
+            marks.push(Mark { line, probe: NONE })
+        }
+    }
+    Written { text: (try out.to_str()).ok() ?? "", marks: move marks }
+}
+
+pub fn blank() -> Plan { Plan { files: [], probes: [], funs: [] } }
+
+priv fn woven(source: str) -> str {
+    let plan = blank()
+    add(mut plan, "a.blood", source.clone(), "p", [], true)
+    write(plan, 0, true).text
+}
+
+/// The names probed on each line, as `line:name`.
+priv fn named(source: str) -> Vec<str> {
+    let plan = blank()
+    add(mut plan, "a.blood", source.clone(), "p", [], true)
+    let out: Vec<str> = []
+    for p in plan.probes {
+        if p.role == .Value { out.push("${p.line}:${p.name}") }
+    }
+    out
+}
+
+test "nothing changes when probes are off" {
+    let s = "namespace p\nfn f(a: u64) -> u64 {\n    let b = a + 1\n    b\n}\n"
+    let plan = blank()
+    add(mut plan, "a.blood", s.clone(), "p", [], true)
+    assert write(plan, 0, false).text == s
+    for i in 0..plan.probes.len() {
+        plan.probes[i].look = .Dropped
+    }
+    assert write(plan, 0, true).text == s
+}
+
+test "params, lets and assignments are recorded" {
+    let n = named("namespace p\nfn f(a: u64, mut b: Vec<u64>) {\n    let c = a\n    c += 1\n    b.push(c)\n    let d = b.len()\n}\n")
+    assert n == ["2:a", "2:b", "3:c", "4:c", "5:b", "6:d"]
+}
+
+test "loop and pattern variables are recorded" {
+    let n = named("namespace p\nfn f(xs: [u64]) {\n    for (i, x) in xs {\n        if g(x) is .Some(v) { h(v) }\n    }\n}\n")
+    assert n == ["2:xs", "3:i", "3:x", "4:v"]
+}
+
+test "a method chain over several lines is one statement" {
+    let s = woven("namespace p\nfn f(a: str) {\n    let b = a\n        .trim()\n        .len()\n    g(b)\n}\n")
+    assert s.contains("let b = a\n        .trim()\n        .len()\np.backflow_rt.t(b)")
+}
+
+test "arms with one expression get braces" {
+    let s = woven("namespace p\nfn f(a: u64) -> u64 {\n    match a {\n        0 => g(a, 1),\n        _ => 2,\n    }\n}\n")
+    assert s.contains("0 => {\n")
+    assert s.contains("g(a, 1)\n},")
+    assert s.contains("_ => 2,")
+}
+
+test "secret names are never printed" {
+    let s = woven("namespace p\nfn f(user_password: str) {\n    g(user_password)\n}\n")
+    assert !s.contains("(user_password)\np.")
+    assert !s.contains("t(user_password)")
+}
+
+test "types without Show get it, once" {
+    let s = woven("namespace p\n@derive(Eq)\npub struct A { n: u64 }\nstruct B { n: u64 }\n@derive(std.Show)\nenum C { X }\n")
+    assert s.contains("@derive(std.Show, Eq)")
+    assert s.contains("@derive(std.Show)\nstruct B")
+    assert s.contains("@derive(std.Show)\nenum C")
+    assert !s.contains("@derive(std.Show)\n@derive")
+}
+
+test "a budgeted function is left alone" {
+    let s = "namespace p\n@budget(max_heap_allocs: 0)\nfn f(a: u64) -> u64 { a }\n"
+    assert woven(s) == s
+}
+
+test "a field that can't be shown gets its own printer" {
+    let plan = blank()
+    add(mut plan, "a.blood", "namespace p\nstruct S<T> {\n    /// n\n    pub n: u64\n    raw: Bytes, api_key: str\n    other: Thing\n}\n", "p", [], true)
+    let s = write(plan, 0, true).text
+    assert s.contains("    pub n: u64\n")
+    assert s.contains("    @std.Show(show: p.backflow_rt.raw) raw: Bytes, @std.Show(show: p.backflow_field_3) api_key: str\n")
+    assert s.contains("\nfn backflow_field_3(x: str, mut s: str) { s.push(\"...\") }\n")
+    assert s.contains("    other: Thing\n")
+}
+
+test "a condition may take several lines" {
+    let s = woven("namespace p\nfn f(a: u64) {\n    if a > 1\n        && a < 4\n    {\n        g(a)\n    }\n    h()\n}\n")
+    assert s.contains("if a > 1\n        && a < 4\n    {")
+    assert s.contains("g(a)")
+}
