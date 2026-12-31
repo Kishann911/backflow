@@ -1,0 +1,20 @@
+/// Fails three calls deep, after printing half a line.
+namespace oops
+
+@derive(std.Show)
+pub struct Bad { why: str }
+fn port(s: str) -> u64 fails { Bad } {
+    let n = (try std.num.parse_u64(s)).ok() ?? 0
+    if n == 0 { fail Bad { why: "not a port: $s" } }
+    n
+}
+fn load(lines: Vec<str>) -> Vec<u64> fails { Bad } {
+    let out: Vec<u64> = []
+    for l in lines { out.push(port(l)?) }
+    out
+}
+pub fn main() needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    std.sys.Stdio.write_out("no newline here")?
+    let ports = load(["80", "443", "http"])?
+    std.sys.Stdio.write_out("${ports.len()}\n")?
+}

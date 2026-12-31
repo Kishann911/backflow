@@ -1,0 +1,1 @@
+Package { name: "oops", version: "0.1.0", entry: "oops.main" }
