@@ -5,6 +5,8 @@ description: Find out why a Blood test or program fails by recording it and read
 
 # Debugging Blood with Backflow
 
+If you have the `backflow` MCP tools (`record_test`, `record_program`, `why`, `show_step`), use those and follow the same steps.
+
 Run these inside the Blood project. Backflow works on a copy and doesn't change the project.
 
 1. Record the failure.
@@ -25,5 +27,6 @@ Notes
 
 - A run that fails exits with 1, and so does a problem with recording it. With `--json`, a recording prints JSON on stdout
   and a problem prints text on stderr.
+- `backflow cover --json` lists the lines no test runs, which helps when you write tests for a change.
 - `value` is what Blood's `Show` prints, cut at 2,000 bytes. Strings inside structs have no quotes.
 - Recordings hold real values. Don't post one publicly without reading it.
