@@ -52,6 +52,10 @@ pub struct Probe {
     pub ty: str
     /// A probe that must be on for this one to be legal, or `backflow.lex.NONE`.
     pub parent: u64
+    /// Its place among the steps of its function. For `Enter`, how many there are.
+    pub slot: u64
+    /// Its look was remembered from an earlier run, and hasn't been doubted yet.
+    pub old: bool
 }
 
 pub struct Fun {
@@ -63,6 +67,12 @@ pub struct Fun {
     pub is_test: bool
     /// How often the compiler refused something here that wasn't a probe itself.
     pub strikes: u64
+    /// Every word in its body, which covers the name of everything it can call.
+    pub words: Vec<str>
+    /// Whether the compiler knows it by `name`. A method in an `impl` block goes by another one.
+    pub known: bool
+    /// The names in the head of its `impl` block. Providing a service, or printing a type, calls methods by these alone.
+    pub owners: Vec<str>
 }
 
 pub struct Edit {
@@ -86,6 +96,8 @@ pub struct Plan {
     pub files: Vec<File>
     pub probes: Vec<Probe>
     pub funs: Vec<Fun>
+    /// For coverage: only the steps, and each of them only once in a call, so that a busy loop stays cheap.
+    pub lean: bool
 }
 
 struct Weaver {
@@ -99,6 +111,11 @@ struct Weaver {
     edits: Vec<Edit>
     scopes: Vec<Vec<str>>
     touch: Vec<str>
+    /// The end of the `impl`, `trait` or `service` block around the current function, as a token index.
+    inside: u64
+    owners: Vec<str>
+    /// Steps of the current function so far.
+    steps: u64
 }
 
 const NONE: u64 = 0xFFFF_FFFF
@@ -279,7 +296,12 @@ priv fn probe(mut w: Weaver, role: Role, line: u64, name: str) -> u64 {
         look = look_for(ty)
         if look == .Dropped { look = .Show }
     }
-    w.probes.push(Probe { role, file: w.file, line, fun: w.fun, name: name.clone(), look, ty: move ty, parent: w.parent })
+    let slot: u64 = 0
+    if role == .Step || role == .Arm {
+        slot = w.steps
+        w.steps += 1
+    }
+    w.probes.push(Probe { role, file: w.file, line, fun: w.fun, name: name.clone(), look, ty: move ty, parent: w.parent, slot, old: false })
     w.probes.len() - 1
 }
 
@@ -566,7 +588,13 @@ priv fn arms(s: str, t: [backflow.lex.Tok], mut w: Weaver, b: u64, unit: bool) {
                 w.parent = id
                 w.scopes.push(names.clone())
                 for n in names { value(mut w, t[x].start, t[x].line, n) }
+                let before = std.mem.take(mut w.touch)
                 walk(s, t, mut w, x, end, false)
+                // What the pattern bound is gone after its arm.
+                for n in std.mem.take(mut w.touch) {
+                    if !names.contains(n) && !before.contains(n) { before.push(n.clone()) }
+                }
+                w.touch = move before
                 let _ = (try w.scopes.pop()).ok()
                 w.parent = outer
                 edit(mut w, t[end - 1].end, id, 1, 0, "")
@@ -709,13 +737,64 @@ priv fn function(s: str, t: [backflow.lex.Tok], mut w: Weaver, i: u64) -> u64 {
     close + 1
 }
 
+priv fn words(s: str, t: [backflow.lex.Tok], open: u64) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in open..t[open].mate {
+        if t[i].kind != .Word { continue }
+        let w: str = s[t[i].start..t[i].end].clone()
+        if seen.insert(w.clone()) { out.push(move w) }
+    }
+    out
+}
+
+/// The functions that `root` may call, directly or not, by name alone. Two methods that share a name both count, so
+/// this is never too few, except for calls nobody wrote down, such as an operator's.
+pub fn reach(plan: Plan, from: Vec<u64>) -> Set<u64> {
+    let named: Map<str, Vec<u64>> = Map.new()
+    for i in 0..plan.funs.len() {
+        if plan.funs[i].is_test { continue }
+        let names = plan.funs[i].owners.clone()
+        names.push(last_name(plan.funs[i].name))
+        for name in names {
+            let all: Vec<u64> = []
+            if named.get_view(name) is .Some(old) { all = old.to_owned() }
+            all.push(i)
+            named.insert(name.clone(), move all)
+        }
+    }
+    let out: Set<u64> = Set.new()
+    let todo = from.clone()
+    while (try todo.pop()).ok() is .Some(f) {
+        if !out.insert(f) { continue }
+        for w in plan.funs[f].words {
+            if named.get_view(w) is .Some(all) {
+                for i in all {
+                    if !out.contains(i) { todo.push(i) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn last_name(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { from = i + 1 }
+    }
+    name[from..name.len()].clone()
+}
+
 priv fn body(s: str, t: [backflow.lex.Tok], mut w: Weaver, open: u64, name: str, line: u64, is_test: bool, names: Vec<str>, ret: str) {
-    w.funs.push(Fun { name: name.clone(), file: w.file, line, end: t[t[open].mate].line, is_test, strikes: 0 })
+    w.funs.push(Fun { name: name.clone(), file: w.file, line, end: t[t[open].mate].line, is_test, strikes: 0, words: words(s, t, open), known: open >= w.inside, owners: if open >= w.inside { [] } else { w.owners.clone() } })
     w.fun = w.funs.len() - 1
     w.ret = if ret == "()" || ret.contains("view ") || ret.starts_with("[") && !ret.contains(";") { "" } else { ret.clone() }
+    w.steps = 0
     let id = probe(mut w, .Enter, line, "")
     edit(mut w, t[open].end, id, 0, 0, "")
     block(s, t, mut w, open, t[open].mate, ret.len() == 0, names, true)
+    w.probes[id].slot = w.steps
     w.fun = NONE
 }
 
@@ -740,7 +819,7 @@ pub fn shown(sources: Vec<str>) -> Vec<str> {
 /// Adds one file to the plan.
 pub fn add(mut plan: Plan, path: str, move source: str, pkg: str, has_show: Vec<str>, probes: bool) {
     let index = plan.files.len()
-    let w = Weaver { file: index, ns: pkg.clone(), fun: NONE, ret: "", parent: NONE, probes: std.mem.take(mut plan.probes), funs: std.mem.take(mut plan.funs), edits: [], scopes: [], touch: [] }
+    let w = Weaver { file: index, ns: pkg.clone(), fun: NONE, ret: "", parent: NONE, probes: std.mem.take(mut plan.probes), funs: std.mem.take(mut plan.funs), edits: [], scopes: [], touch: [], inside: 0, owners: [], steps: 0 }
     if probes {
         let t = backflow.lex.tokens(source)
         let i: u64 = 0
@@ -761,6 +840,18 @@ pub fn add(mut plan: Plan, path: str, move source: str, pkg: str, has_show: Vec<
                 show_for(source, t, mut w, i, has_show)
                 i += 2
                 continue
+            }
+            if (backflow.lex.is(source, q, "impl") || backflow.lex.is(source, q, "trait") || backflow.lex.is(source, q, "service") || backflow.lex.is(source, q, "layer")) && i >= w.inside {
+                let b = i + 1
+                let owners: Vec<str> = []
+                while b < t.len() && !is(source, t, b, "{") && !is(source, t, b, ";") {
+                    if t[b].kind == .Word && t[b].end - t[b].start > 1 && !one_of(source, t[b], ["std", "for", "default", "Show"]) { owners.push(source[t[b].start..t[b].end].clone()) }
+                    b += 1
+                }
+                if is(source, t, b, "{") && t[b].mate != NONE {
+                    w.inside = t[b].mate
+                    w.owners = move owners
+                }
             }
             if backflow.lex.is(source, q, "fn") && i + 1 < t.len() && t[i + 1].kind == .Word {
                 i = function(source, t, mut w, i)
@@ -819,6 +910,19 @@ pub fn look_for(ty: str) -> Look {
 priv fn code(plan: Plan, x: Edit, rt: str) -> str {
     let p = plan.probes[x.probe]
     let id = x.probe
+    if plan.lean {
+        // Each call remembers which of its steps it has reported, in a word per 64 steps.
+        let word = "backflow_seen${p.slot / 64}"
+        let bit = "${1u64 << (p.slot % 64)}"
+        if p.role == .Enter {
+            let out = ""
+            for i in 0..(p.slot + 63) / 64 { out.push("\nlet backflow_seen$i: u64 = 0") }
+            return "$out\n"
+        }
+        let once = if p.look == .Opaque { "$rt.l($id)" } else { "if ($word & $bit) == 0 {\n$word |= $bit\n$rt.l($id)\n}" }
+        if p.role == .Step { return "\n$once\n" }
+        if p.role == .Arm { return if x.part == 0 { "{\n$once\n" } else { "\n}" } }
+    }
     let print: str = match p.look {
         .Ask => "t",
         .Show => "v",
@@ -896,7 +1000,7 @@ pub fn write(plan: Plan, file: u64, probes: bool) -> Written {
     Written { text: (try out.to_str()).ok() ?? "", marks: move marks }
 }
 
-pub fn blank() -> Plan { Plan { files: [], probes: [], funs: [] } }
+pub fn blank() -> Plan { Plan { files: [], probes: [], funs: [], lean: false } }
 
 priv fn woven(source: str) -> str {
     let plan = blank()

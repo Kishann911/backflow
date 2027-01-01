@@ -22,6 +22,58 @@ pub struct Agreed {
     /// One list per file of the plan.
     pub marks: Vec<Vec<backflow.weave.Mark>>
     pub rounds: u64
+    /// What the compiler said the last time. For a test, that's also how it ran.
+    pub last: std.sys.Output
+    /// The functions the goal can reach, or nothing when it was the whole project.
+    pub within: Set<u64>
+}
+
+/// What has to compile. Blood keeps nothing from a check that fails, so each round starts from scratch, and asking only
+/// for what one test or program reaches is many times faster than asking for the whole project.
+pub struct Goal {
+    /// The command to run in the copy.
+    pub args: Vec<str>
+    /// The command that says whether the project compiled before there were probes in it.
+    pub plain: Vec<str>
+    /// The test or function everything starts from, or `""` for the whole project.
+    pub root: str
+    /// Only find out which lines run.
+    pub lean: bool
+}
+
+pub fn everything() -> Goal { Goal { args: ["--json", "--all-errors", "check"], plain: ["--json", "--all-errors", "check"], root: "", lean: false } }
+
+/// Checks a list of functions by name. The compiler finds what a test calls one level at a time, which takes a round
+/// each, so it's told about all of them at once. A name it doesn't know is taken off the list.
+priv fn ask(copy: str, plan: backflow.weave.Plan, within: Set<u64>, files: Set<u64>, mut unknown: Set<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    while true {
+        let args: Vec<str> = ["--json", "--all-errors", "check"]
+        for i in 0..plan.funs.len() {
+            if within.contains(i) && plan.funs[i].known && !unknown.contains(plan.funs[i].name) { args.push(plan.funs[i].name.clone()) }
+        }
+        // A method that has no name of its own is asked about with its whole file.
+        for f in files.items_view() { args.push(plan.files[f].path.clone()) }
+        let out = call(copy, args)?
+        let lead = "no matching definitions for "
+        let .Some(a) = (try out.stdout.find(lead)).ok() else { return out }
+        let before = unknown.len()
+        let rest: str = out.stdout[(a + lead.len())..out.stdout.len()].clone()
+        for i in 0..plan.funs.len() {
+            if within.contains(i) && rest.starts_with(plan.funs[i].name) { let _ = unknown.insert(plan.funs[i].name.clone()) }
+        }
+        if unknown.len() == before { return out }
+    }
+    call(copy, ["--json", "check"])?
+}
+
+/// The functions named `root`, or every `main` when a program's entry isn't named.
+priv fn roots(plan: backflow.weave.Plan, root: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..plan.funs.len() {
+        let n = plan.funs[i].name.clone()
+        if n == root || (root == "main" && n.ends_with(".main")) { out.push(i) }
+    }
+    out
 }
 
 /// The project itself doesn't compile, so there's nothing to record.
@@ -98,6 +150,21 @@ pub fn refusal(text: str) -> Refusal {
     r
 }
 
+/// Splits text that may hold several refusals.
+priv fn split(report: str, mut out: Vec<Refusal>) {
+    let current = ""
+    for line in report.lines() {
+        if line.starts_with("[") && line.contains("] rejected ") {
+            if current.len() > 0 { out.push(refusal(current)) }
+            current = line.clone()
+        } else if current.len() > 0 {
+            current.push("\n")
+            current.push(line)
+        }
+    }
+    if current.len() > 0 { out.push(refusal(current)) }
+}
+
 /// The refusals in a report, in JSON or as text.
 pub fn refusals(report: str) -> Vec<Refusal> {
     let out: Vec<Refusal> = []
@@ -112,23 +179,16 @@ pub fn refusals(report: str) -> Vec<Refusal> {
                 if list.at_view(i) is .Some(d) {
                     let body = d.as_str() ?? d.encode()
                     if d.get_view("why") is .Some(why) { body = why.as_str() ?? body }
-                    out.push(refusal(body))
+                    // Everything a test reaches is refused together, as one text.
+                    let before = out.len()
+                    split(body, mut out)
+                    if out.len() == before { out.push(refusal(body)) }
                 }
             }
         }
         return out
     }
-    let current = ""
-    for line in report.lines() {
-        if line.starts_with("[") && line.contains("] rejected ") {
-            if current.len() > 0 { out.push(refusal(current)) }
-            current = line.clone()
-        } else if current.len() > 0 {
-            current.push("\n")
-            current.push(line)
-        }
-    }
-    if current.len() > 0 { out.push(refusal(current)) }
+    split(report, mut out)
     out
 }
 
@@ -147,6 +207,22 @@ priv fn quoted(text: str, lead: str) -> Option<str> {
 pub fn refuse(mut plan: backflow.weave.Plan, id: u64, r: Refusal) {
     let look = plan.probes[id].look
     let role = plan.probes[id].role
+    if plan.lean {
+        // A step that can't remember whether it has run can still say so each time.
+        if role == .Enter {
+            for i in 0..plan.probes.len() {
+                if plan.probes[i].fun == plan.probes[id].fun && plan.probes[i].look == .Show { plan.probes[i].look = .Opaque }
+            }
+        }
+        plan.probes[id].look = if role != .Enter && look == .Show { .Opaque } else { .Dropped }
+        return
+    }
+    if plan.probes[id].old && role == .Value && look != .Ask {
+        // Something it depends on has changed since, so its type may have too.
+        plan.probes[id].old = false
+        plan.probes[id].look = .Ask
+        return
+    }
     if role == .Value && look == .Ask {
         if revealed(r.text) is .Some(ty) {
             plan.probes[id].look = backflow.weave.look_for(ty)
@@ -244,6 +320,13 @@ priv fn strike(mut plan: backflow.weave.Plan, file: u64, line: u64) -> bool {
                 if plan.probes[i].fun != f || plan.probes[i].look == .Dropped { continue }
                 let role = plan.probes[i].role
                 let near = plan.probes[i].line == line
+                if plan.lean && level == 1 {
+                    if role != .Enter && plan.probes[i].look == .Show {
+                        plan.probes[i].look = .Opaque
+                        changed = true
+                    }
+                    continue
+                }
                 let go = match level {
                     1 => near && role != .Step && role != .Enter,
                     2 => (role == .Value && plan.probes[i].line <= line) || role == .Ret || role == .Give,
@@ -278,6 +361,14 @@ priv fn strike(mut plan: backflow.weave.Plan, file: u64, line: u64) -> bool {
 }
 
 /// Acts on a round of refusals. Returns whether anything changed.
+/// Whether a type, or one it's made of, gets its `Show` from a probe.
+priv fn derived(plan: backflow.weave.Plan, ty: str) -> bool {
+    for x in plan.probes {
+        if x.role == .Derive && x.look != .Dropped && backflow.trail.mentions(ty, x.name) { return true }
+    }
+    false
+}
+
 pub fn act(mut plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>, all: Vec<Refusal>) -> bool {
     let done: Set<u64> = Set.new()
     let struck: Set<u64> = Set.new()
@@ -296,7 +387,7 @@ pub fn act(mut plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>, 
     let hopeless: Set<str> = Set.new()
     for r in all {
         if unread && r.code != "syntax_error" { continue }
-        if deriving && (r.code == "derive_attr" || (r.code == "trait_impl" && r.text.contains("`std.Show` for `"))) { continue }
+        if deriving && (r.code == "derive_attr" || (r.code == "trait_impl" && r.text.contains("`std.Show` for `") && derived(plan, quoted(r.text, "`std.Show` for `") ?? ""))) { continue }
         if r.code == "trait_impl" {
             if quoted(r.text, "`std.Show` for `") is .Some(ty) {
                 // A single letter is a type parameter, which says nothing about other functions.
@@ -361,7 +452,7 @@ pub fn write(p: backflow.project.Project, plan: backflow.weave.Plan, probes: boo
 /// How one file's probes were settled, so they needn't be again until it changes.
 @derive(std.Json)
 struct Memory {
-    path: str
+    /// Of the source it covers.
     hash: u64
     looks: str
     types: Vec<str>
@@ -370,36 +461,77 @@ struct Memory {
 @derive(std.Json)
 struct Memories {
     made_by: str
-    files: Vec<Memory>
+    parts: Vec<Memory>
+}
+
+test "all that a test reaches is refused as one text" {
+    let all = refusals("{\"refusals\":[{\"name\":\"p.t\",\"why\":\"[check] rejected a: x at m.blood:1:1\\n --> m.blood:1:1\\n[check] rejected b: y at m.blood:2:1\\n --> m.blood:2:1\"}]}")
+    assert all.len() == 2
+    assert all[1].spots[0].line == 2
 }
 
 const LOOKS: [backflow.weave.Look; 9] = [.Ask, .Show, .Items, .Texts, .Bytes, .Text, .Opaque, .Hidden, .Dropped]
 
-priv fn stamp() -> str { "${backflow.VERSION}.4" }
+priv fn stamp() -> str { "${backflow.VERSION}.8" }
 
-/// The first probe of each file, and one past the last of all.
-priv fn starts(plan: backflow.weave.Plan) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..plan.probes.len() {
-        while out.len() <= plan.probes[i].file { out.push(i) }
+/// A run of probes that belong together, one function's or a few types', and the hash of their source.
+@derive(Copy)
+struct Group {
+    hash: u64
+    from: u64
+    to: u64
+}
+
+/// Where each line of a file starts, and its length at the end.
+priv fn line_starts(source: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for k in 0..source.len() {
+        if source.byte(k) == '\n' { out.push(k + 1) }
     }
-    while out.len() <= plan.files.len() { out.push(plan.probes.len()) }
+    out.push(source.len())
+    out
+}
+
+/// Answers are remembered by function, so that an edit forgets only what it touched.
+priv fn groups(plan: backflow.weave.Plan) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let starts: Vec<u64> = []
+    let file = NONE
+    let i: u64 = 0
+    while i < plan.probes.len() {
+        let p = plan.probes[i]
+        let to = i
+        while to < plan.probes.len() && plan.probes[to].fun == p.fun && plan.probes[to].file == p.file { to += 1 }
+        let text = ""
+        if p.fun == NONE {
+            text = plan.files[p.file].path.clone()
+            for k in i..to { text.push(" ${std.text.show(plan.probes[k].role)} ${plan.probes[k].name}") }
+        } else {
+            if file != p.file {
+                file = p.file
+                starts = line_starts(plan.files[p.file].source)
+            }
+            let f = plan.funs[p.fun]
+            let end = starts[std.num.min(f.end, starts.len() - 1)]
+            text = "${f.name} ${plan.files[p.file].source[starts[f.line - 1]..end]}"
+        }
+        out.push(Group { hash: std.hash.wyhash(std.bytes.of_str(text), 7), from: i, to })
+        i = to
+    }
     out
 }
 
 priv fn remember(plan: backflow.weave.Plan, p: backflow.project.Project) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let at = starts(plan)
-    let m = Memories { made_by: stamp(), files: [] }
-    for f in 0..plan.files.len() {
-        if at[f] == at[f + 1] { continue }
-        let one = Memory { path: plan.files[f].path.clone(), hash: std.hash.wyhash(std.bytes.of_str(plan.files[f].source), 7), looks: "", types: [] }
-        for i in at[f]..at[f + 1] {
+    let m = Memories { made_by: stamp(), parts: [] }
+    for g in groups(plan) {
+        let one = Memory { hash: g.hash, looks: "", types: [] }
+        for i in g.from..g.to {
             for k in 0..LOOKS.len() {
                 if LOOKS[k] == plan.probes[i].look { one.looks.push("$k") }
             }
             one.types.push(plan.probes[i].ty.clone())
         }
-        m.files.push(move one)
+        m.parts.push(move one)
     }
     std.sys.Fs.write_atomic(std.path.join(p.home, "settled.json"), std.bytes.of_str(std.json.encode(m)))?
 }
@@ -408,32 +540,44 @@ priv fn recall(mut plan: backflow.weave.Plan, p: backflow.project.Project) needs
     let .Some(text) = (try std.sys.Fs.read_text(std.path.join(p.home, "settled.json"))).ok() else { return }
     let .Some(m) = (try std.json.decode<Memories>(text)).ok() else { return }
     if m.made_by != stamp() { return }
-    let at = starts(plan)
-    let known: Map<str, u64> = Map.new()
-    for i in 0..m.files.len() { known.insert(m.files[i].path.clone(), i) }
-    for f in 0..plan.files.len() {
-        let .Some(i) = known.lookup(plan.files[f].path) else { continue }
-        let one = m.files[i]
-        if one.looks.len() != at[f + 1] - at[f] || one.types.len() != one.looks.len() { continue }
-        if one.hash != std.hash.wyhash(std.bytes.of_str(plan.files[f].source), 7) { continue }
-        for k in 0..one.looks.len() {
-            plan.probes[at[f] + k].look = LOOKS[(one.looks.byte(k) - '0').to_u64()]
-            plan.probes[at[f] + k].ty = one.types[k].clone()
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..m.parts.len() { known.insert(m.parts[i].hash, i) }
+    for g in groups(plan) {
+        let .Some(i) = known.lookup(g.hash) else { continue }
+        if m.parts[i].looks.len() != g.to - g.from || m.parts[i].types.len() != g.to - g.from { continue }
+        for k in 0..(g.to - g.from) {
+            plan.probes[g.from + k].look = LOOKS[(m.parts[i].looks.byte(k) - '0').to_u64()]
+            plan.probes[g.from + k].ty = m.parts[i].types[k].clone()
+            plan.probes[g.from + k].old = true
         }
     }
 }
 
 /// Checks the project as its author wrote it, so its own errors are never mistaken for refused probes.
-priv fn sound(p: backflow.project.Project) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Broken } {
-    let out = call(p.root, ["--json", "--all-errors", "check"])?
-    if out.status is .Code(0) { return }
+priv fn sound(p: backflow.project.Project, goal: Goal) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let out = call(p.root, goal.plain)?
+    let all = refusals(out.stdout)
+    if compiled(out, all) { return }
     let report = ""
-    for r in refusals(out.stdout) {
+    for r in all {
         report.push(r.text)
         report.push("\n")
     }
+    if report == "" {
+        // A manifest that Blood can't read is one message, not a list of refusals.
+        let whole = (try std.json.Value.parse(out.stdout.trim())).ok() ?? .Null
+        report = backflow.wire.text(whole, "message")
+    }
     if report == "" { report = "${out.stdout}${out.stderr}" }
     fail Broken { report }
+}
+
+/// Whether the code compiled. A test that fails has compiled, although the command fails too.
+priv fn compiled(out: std.sys.Output, all: Vec<Refusal>) -> bool {
+    if out.status is .Code(0) { return true }
+    if all.len() > 0 { return false }
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { return false }
+    if v.get_view("choices") is .Some(list) { list.len() > 0 } else { false }
 }
 
 /// The compiler mentions a variable's type only once. This gives it to the variable's other probes.
@@ -452,8 +596,35 @@ priv fn name_types(mut plan: backflow.weave.Plan) {
     }
 }
 
-/// Copies the project, probes it, and settles the probes. `only` limits probing to paths that contain it.
-pub fn settle(p: backflow.project.Project, only: str) -> Agreed needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, Broken, Stuck } {
+/// The functions a round of refusals was about. The compiler never got to the others.
+priv fn reached(plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>, all: Vec<Refusal>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for r in all {
+        for x in r.spots {
+            let f = file_of(plan, x.path)
+            if f == NONE || x.line == 0 || x.line > marks[f].len() { continue }
+            let m = marks[f][x.line - 1]
+            let fun = if m.probe != NONE { plan.probes[m.probe].fun } else { fun_at(plan, f, m.line) }
+            if fun != NONE { let _ = out.insert(fun) }
+        }
+    }
+    out
+}
+
+/// Whether any refusal might be the author's own mistake: it isn't about a probe.
+priv fn suspect(plan: backflow.weave.Plan, marks: Vec<Vec<backflow.weave.Mark>>, all: Vec<Refusal>) -> bool {
+    if all.len() == 0 { return true }
+    for r in all {
+        if r.spots.len() == 0 { return true }
+        let f = file_of(plan, r.spots[0].path)
+        let line = r.spots[0].line
+        if f == NONE || line == 0 || line > marks[f].len() || marks[f][line - 1].probe == NONE { return true }
+    }
+    false
+}
+
+/// Copies the project, probes it, and settles the probes that `goal` needs. `only` limits probing to paths that contain it.
+pub fn settle(p: backflow.project.Project, only: str, goal: Goal) -> Agreed needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, Broken, Stuck } {
     let packages = backflow.project.packages(p)
     let texts: Vec<str> = []
     for s in p.sources { texts.push(s.text.clone()) }
@@ -481,22 +652,51 @@ pub fn settle(p: backflow.project.Project, only: str) -> Agreed needs { std.sys.
     }
     backflow.project.sync(p, written)?
 
+    if goal.lean {
+        plan.lean = true
+        for i in 0..plan.probes.len() {
+            let f = plan.probes[i].fun
+            let role = plan.probes[i].role
+            if f == NONE || plan.funs[f].is_test || (role != .Enter && role != .Step && role != .Arm) { plan.probes[i].look = .Dropped }
+        }
+    }
     recall(mut plan, p)
+    let within = backflow.weave.reach(plan, roots(plan, goal.root))
+    let unknown: Set<str> = Set.new()
+    // The ones the next round has to ask about. The rest have nothing left to refuse.
+    let open = backflow.weave.reach(plan, roots(plan, goal.root))
+    // Whether many functions in `within` still have to be agreed on, before the goal itself is tried. After an edit it's
+    // only a few, and the goal finds those by itself.
+    let fresh: u64 = 0
+    for x in plan.probes {
+        if x.look == .Ask && x.fun != NONE && within.contains(x.fun) { fresh += 1 }
+    }
+    let asking = fresh > 20
     let rounds: u64 = 0
     // Kept beside the recording, for bug reports.
     let log = ""
     while true {
         rounds += 1
         let marks = write(p, plan, true)?
-        let out = call(p.copy, ["--json", "--all-errors", "check"])?
-        if out.status is .Code(0) {
-            if rounds > 1 { backflow.project.put(std.path.join(p.home, "settling.log"), log)? }
+        let files: Set<u64> = Set.new()
+        if asking {
+            for x in plan.probes {
+                if x.look == .Ask && x.fun != NONE && open.contains(x.fun) && !plan.funs[x.fun].known { let _ = files.insert(x.file) }
+            }
+        }
+        let out = if asking { ask(p.copy, plan, open, files, mut unknown)? } else { call(p.copy, goal.args)? }
+        let all = refusals(out.stdout)
+        if asking && out.status is .Code(0) {
+            asking = false
+            continue
+        }
+        if compiled(out, all) {
+            if log.len() > 0 { backflow.project.put(std.path.join(p.home, "settling.log"), log)? }
             name_types(mut plan)
             remember(plan, p)?
-            return Agreed { plan: move plan, marks: move marks, rounds }
+            return Agreed { plan: move plan, marks: move marks, rounds, last: move out, within: move within }
         }
-        let all = refusals(out.stdout)
-        if rounds == 1 { sound(p)? }
+        if rounds == 1 && suspect(plan, marks, all) { sound(p, goal)? }
         for r in all {
             log.push("round $rounds: ${r.text.lines()[0]}")
             for x in r.spots {
@@ -516,12 +716,35 @@ pub fn settle(p: backflow.project.Project, only: str) -> Agreed needs { std.sys.
         }
         if parsed {
             // Whatever the compiler had nothing to say about can be printed the usual way.
+            let seen = reached(plan, marks, all)
+            let next = seen.clone()
             for i in 0..plan.probes.len() {
-                if plan.probes[i].look == .Ask {
+                let f = plan.probes[i].fun
+                if plan.probes[i].look == .Ask && (goal.root == "" || seen.contains(f) || (asking && f != NONE && (files.contains(plan.probes[i].file) || (within.contains(f) && plan.funs[f].known)))) {
+                    // One refusal can hide the next, in another arm of the same `match`. Those get asked again, for a while.
+                    if rounds < 4 && seen.contains(f) { continue }
                     plan.probes[i].look = .Show
                     changed = true
+                    if f != NONE { let _ = next.insert(f) }
                 }
             }
+            if asking { open = move next }
+        }
+        if !asking && goal.root != "" {
+            // Asking about the functions that were refused is much quicker than trying the whole goal again. The goal
+            // may also call something that the names didn't show, so what that may call is added.
+            let met = reached(plan, marks, all)
+            let more: Vec<u64> = []
+            for f in met.items_view() {
+                if !within.contains(f) { more.push(f) }
+                if plan.funs[f].known && !unknown.contains(plan.funs[f].name) { asking = true }
+            }
+            let wider = backflow.weave.reach(plan, more)
+            for f in wider.items_view() {
+                let _ = within.insert(f)
+                let _ = met.insert(f)
+            }
+            open = move met
         }
         if !changed || rounds > 80 {
             backflow.project.put(std.path.join(p.home, "settling.log"), log)?

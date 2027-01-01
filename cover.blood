@@ -1,0 +1,282 @@
+/// Finds out which lines the tests run, with one probe per statement and no help from the compiler.
+namespace backflow.cover
+
+const NONE: u64 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct Line {
+    pub line: u64
+    pub ran: bool
+}
+
+pub struct FileCover {
+    pub path: str
+    /// Every line with a statement on it, in order.
+    pub lines: Vec<Line>
+    /// The functions, as their name, line, and whether they ran.
+    pub functions: Vec<(str, u64, bool)>
+}
+
+pub struct Cover {
+    pub files: Vec<FileCover>
+    pub passed: u64
+    pub failed: Vec<str>
+    /// Tests that were too slow to finish with probes in them.
+    pub slow: Vec<str>
+    /// Statements the compiler wouldn't let a probe near.
+    pub blind: u64
+}
+
+/// The numbers after each `~bf~l` in a report. They're the same in JSON as they were on the screen.
+priv fn marks(text: str, mut seen: Set<u64>) {
+    let lead = "${backflow.runtime.MARK}l"
+    let from: u64 = 0
+    while (try text.find_from(lead, from)).ok() is .Some(a) {
+        let i = a + lead.len()
+        let n: u64 = 0
+        while i < text.len() && backflow.lex.is_digit(text.byte(i)) {
+            n = n * 10 + (text.byte(i) - '0').to_u64()
+            i += 1
+        }
+        let _ = seen.insert(n)
+        from = i
+    }
+}
+
+struct Results {
+    passed: u64
+    failed: Vec<str>
+    /// Ran for too long, or printed too much. Either way, nothing is known about them.
+    stopped: Vec<str>
+}
+
+priv fn results(out: std.sys.Output) -> Results fails { backflow.session.Said } {
+    let r = Results { passed: 0, failed: [], stopped: [] }
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { fail backflow.session.Said { text: "${out.stdout}${out.stderr}" } }
+    let loud: Set<str> = Set.new()
+    if v.get_view("refusals") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(one) = all.at_view(i) else { continue }
+            let why = backflow.wire.text(one, "why")
+            if !backflow.session.too_loud(why) { fail backflow.session.Said { text: "Blood couldn't build every test, so nothing was measured.\n\n$why" } }
+            let name = backflow.wire.text(one, "name")
+            if loud.insert(name.clone()) { r.stopped.push(move name) }
+        }
+    }
+    let count: u64 = 0
+    if v.get_view("choices") is .Some(list) {
+        count = list.len()
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            let stop = backflow.wire.text(backflow.wire.part(one, "observation"), "stop")
+            let name = backflow.wire.text(one, "name")
+            if loud.contains(name) { continue }
+            if stop == "Complete" { r.passed += 1 } else if stop == "Timeout" { r.stopped.push(move name) } else { r.failed.push(move name) }
+        }
+    }
+    if count == 0 && r.stopped.len() == 0 { fail backflow.session.Said { text: "There are no tests here to measure." } }
+    r
+}
+
+pub fn measure(root: str, only: str, timeout: u64) -> Cover needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, backflow.agree.Broken, backflow.agree.Stuck, backflow.session.Said } {
+    let p = backflow.project.read(root)?
+    // Beside the recordings, because the two weave the same files differently.
+    p.home = std.path.join(p.home, "cover")
+    p.copy = std.path.join(p.home, "copy")
+    std.sys.Fs.make_dir_all(p.home)?
+    let goal = backflow.agree.everything()
+    goal.lean = true
+    let a = backflow.agree.settle(p, only, goal)?
+    let seen: Set<u64> = Set.new()
+    let c = Cover { files: [], passed: 0, failed: [], slow: [], blind: 0 }
+    // Blood keeps only so much of what a run prints, and all its tests share that. When it's too much, a few tests go
+    // first. The lines they prove need no probe any more, which makes the rest much quieter.
+    let todo: Vec<Vec<str>> = [[]]
+    let written: u64 = 0
+    let runs: u64 = 0
+    while (try todo.pop()).ok() is .Some(group) {
+        runs += 1
+        if runs > 24 {
+            for n in group { c.slow.push(n.clone()) }
+            continue
+        }
+        if seen.len() > written {
+            for i in 0..a.plan.probes.len() {
+                if seen.contains(i) { a.plan.probes[i].look = .Dropped }
+            }
+            let _ = backflow.agree.write(p, a.plan, true)?
+            written = seen.len()
+        }
+        let args: Vec<str> = ["--json", "test", "--engine", "native", "--show-output", "--timeout", "$timeout"]
+        if group.len() > 0 { args.push("--exact") }
+        for n in group {
+            args.push("-k")
+            args.push(n.clone())
+        }
+        let out = backflow.agree.call(p.copy, args)?
+        marks(out.stdout, mut seen)
+        let r = results(out)?
+        c.passed += r.passed
+        for n in r.failed { c.failed.push(n.clone()) }
+        let again = r.stopped.len()
+        if again == 0 { continue }
+        // Nothing got quieter and it's the same tests as before, so there's no point in asking again.
+        if again == group.len() && again == 1 && seen.len() == written {
+            c.slow.push(r.stopped[0].clone())
+            continue
+        }
+        let few = std.num.max(1, again / 8)
+        let first: Vec<str> = []
+        let rest: Vec<str> = []
+        for i in 0..again {
+            if i < few { first.push(r.stopped[i].clone()) } else { rest.push(r.stopped[i].clone()) }
+        }
+        if rest.len() > 0 { todo.push(move rest) }
+        todo.push(move first)
+    }
+    for f in 0..a.plan.files.len() {
+        let one = FileCover { path: a.plan.files[f].path.clone(), lines: [], functions: [] }
+        let at: Map<u64, bool> = Map.new()
+        let ran: Set<u64> = Set.new()
+        for i in 0..a.plan.probes.len() {
+            let x = a.plan.probes[i]
+            if x.file != f || (x.role != .Step && x.role != .Arm) || x.fun == NONE || a.plan.funs[x.fun].is_test { continue }
+            let hit = seen.contains(i)
+            if x.look == .Dropped && !hit {
+                c.blind += 1
+                continue
+            }
+            at.insert(x.line, hit || (at.lookup(x.line) ?? false))
+            if hit { let _ = ran.insert(x.fun) }
+        }
+        if at.len() == 0 { continue }
+        for l in at.keys_view() { one.lines.push(Line { line: l, ran: at.lookup(l) ?? false }) }
+        one.lines.sort_by { x, y => x.line.cmp(y.line) }
+        for i in 0..a.plan.funs.len() {
+            let g = a.plan.funs[i]
+            if g.file == f && !g.is_test { one.functions.push((g.name.clone(), g.line, ran.contains(i))) }
+        }
+        c.files.push(move one)
+    }
+    c.files.sort_by { x, y => x.path.cmp(y.path) }
+    c
+}
+
+pub fn FileCover.ran(f: FileCover) -> u64 {
+    let n: u64 = 0
+    for l in f.lines {
+        if l.ran { n += 1 }
+    }
+    n
+}
+
+/// How many lines ran, and how many there are.
+pub fn total(c: Cover) -> (u64, u64) {
+    let ran: u64 = 0
+    let all: u64 = 0
+    for f in c.files {
+        ran += f.ran()
+        all += f.lines.len()
+    }
+    (ran, all)
+}
+
+/// The lines that never ran, with neighbours joined: `11-13, 40`.
+pub fn gaps(lines: Vec<Line>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].ran {
+            i += 1
+            continue
+        }
+        let from = lines[i].line
+        let to = from
+        while i < lines.len() && !lines[i].ran {
+            to = lines[i].line
+            i += 1
+        }
+        out.push(if to == from { "$from" } else { "$from-$to" })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn pad(s: str, width: u64, left: bool) -> str {
+    let out = s.clone()
+    while out.len() < width { out = if left { " $out" } else { "$out " } }
+    out
+}
+
+/// The share of lines that ran, out of 100.
+pub fn percent(t: (u64, u64)) -> u64 { if t.1 == 0 { 100 } else { t.0 * 100 / t.1 } }
+
+pub fn table(c: Cover, paint: backflow.report.Paint) -> str {
+    let out = "\n"
+    let width: u64 = 5
+    for f in c.files { width = std.num.max(width, std.num.min(f.path.len(), 48)) }
+    for f in c.files {
+        let n = f.lines.len()
+        let share = f.ran() * 100 / n
+        let percent = pad("$share%", 4, true)
+        let missing = gaps(f.lines)
+        if missing.len() > 60 { missing = "${missing[0..57]}..." }
+        out.push("  ${pad(f.path, width, false)}  ${if share >= 80 { paint.green(percent) } else if share >= 50 { percent } else { paint.red(percent) }}  ${pad("${f.ran()} of $n", 12, true)}  ${paint.dim(missing)}\n")
+    }
+    let t = total(c)
+    out.push("\n  ${paint.bold(pad("Total", width, false))}  ${paint.bold(pad("${percent(t)}%", 4, true))}  ${pad("${t.0} of ${t.1}", 12, true)}  ${paint.dim("lines run by ${c.passed + c.failed.len()} tests. The last column lists the lines that never ran.")}\n")
+    if c.failed.len() > 0 { out.push("\n  ${paint.red("${c.failed.len()} of them failed")}, and count up to where they stopped.\n") }
+    if c.slow.len() > 0 { out.push("\n  Too slow to measure, so lines that only these reach count as not run:\n    ${std.text.join(c.slow, "\n    ")}\n") }
+    if c.blind > 0 { out.push("  ${paint.dim("${c.blind} statements can't be measured, and aren't counted.")}\n") }
+    out
+}
+
+/// The format that Codecov, Coveralls, and editors read.
+pub fn lcov(c: Cover) -> str {
+    let out = ""
+    for f in c.files {
+        out.push("TN:\nSF:${f.path}\n")
+        let hit: u64 = 0
+        for g in f.functions { out.push("FN:${g.1},${g.0}\n") }
+        for g in f.functions {
+            if g.2 { hit += 1 }
+            out.push("FNDA:${if g.2 { "1" } else { "0" }},${g.0}\n")
+        }
+        out.push("FNF:${f.functions.len()}\nFNH:$hit\n")
+        for l in f.lines { out.push("DA:${l.line},${if l.ran { "1" } else { "0" }}\n") }
+        out.push("LF:${f.lines.len()}\nLH:${f.ran()}\nend_of_record\n")
+    }
+    out
+}
+
+pub fn json(c: Cover) -> str {
+    let files: Vec<str> = []
+    for f in c.files {
+        let o = backflow.wire.obj()
+        o.str("path", f.path)
+        o.num("lines", f.lines.len())
+        o.num("ran", f.ran())
+        o.str("never_ran", gaps(f.lines))
+        files.push(o.done())
+    }
+    let t = total(c)
+    let o = backflow.wire.obj()
+    o.num("lines", t.1)
+    o.num("ran", t.0)
+    o.num("tests", c.passed + c.failed.len())
+    o.num("failed", c.failed.len())
+    o.num("too_slow", c.slow.len())
+    o.json("files", backflow.wire.list(files))
+    o.done()
+}
+
+test "lines that never ran are joined over the gaps between them" {
+    let l: Vec<Line> = [Line { line: 3, ran: true }, Line { line: 5, ran: false }, Line { line: 9, ran: false }, Line { line: 10, ran: true }, Line { line: 12, ran: false }]
+    assert gaps(l) == "5-9, 12"
+    assert gaps([Line { line: 1, ran: true }]) == ""
+}
+
+test "marks are read out of a report" {
+    let seen: Set<u64> = Set.new()
+    marks("{\"detail\":\"rt.blood:4: ~bf~l12\\nrt.blood:4: ~bf~l7\\n~bf~x3\"}", mut seen)
+    assert seen.len() == 2 && seen.contains(12) && seen.contains(7)
+}

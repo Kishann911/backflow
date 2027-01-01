@@ -1,0 +1,199 @@
+/// Makes recordings. The command line, the editor, and coding agents all start here.
+namespace backflow.session
+
+const NONE: u64 = 0xFFFF_FFFF
+
+/// Something went wrong that the person asking can read and act on.
+pub struct Said {
+    pub text: str
+    /// Nothing is wrong: every test passes, so there was no failure to record.
+    pub fine: bool = false
+}
+
+/// What to record.
+pub struct Wish {
+    /// `test` or `run`.
+    pub verb: str
+    /// The test, or the program's entry. Empty means the first test that fails, or the package's own entry.
+    pub name: str
+    /// The program's arguments.
+    pub rest: Vec<str>
+    /// Where the program runs.
+    pub cwd: str
+    pub seed: str
+    pub only: str
+    pub limit: u64
+    pub timeout: u64
+    /// Whether the program may read what's typed.
+    pub typing: bool
+}
+
+pub fn wish(verb: str, name: str) -> Wish { Wish { verb: verb.clone(), name: name.clone(), rest: [], cwd: ".", seed: "", only: "", limit: 200_000, timeout: 30, typing: false } }
+
+pub struct Took {
+    pub trace: backflow.record.Trace
+    /// What the program itself printed.
+    pub printed: str
+    /// Statements that can be recorded, and all of them, in the functions this recording could reach.
+    pub kept: u64
+    pub statements: u64
+}
+
+/// The last recording of the project around `from`.
+pub fn last(from: str) -> backflow.record.Trace needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, backflow.project.NoProject, Said } {
+    let home = backflow.project.home(backflow.project.root(from)?)
+    let .Some(text) = (try std.sys.Fs.read_text(std.path.join(home, "last.json"))).ok() else {
+        fail Said { text: "There's no recording of this project yet. Make one with: backflow test, or backflow run" }
+    }
+    let .Some(t) = (try std.json.decode<backflow.record.Trace>(text)).ok() else {
+        fail Said { text: "The last recording was made by another version of Backflow. Make a new one with: backflow test, or backflow run" }
+    }
+    t
+}
+
+priv fn save(p: backflow.project.Project, t: backflow.record.Trace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.home)?
+    std.sys.Fs.write_atomic(std.path.join(p.home, "last.json"), std.bytes.of_str(std.json.encode(t)))?
+}
+
+/// Why Blood refused to build some of the tests, in its own words.
+pub fn refused(report: std.json.Value) -> str {
+    let out = ""
+    if report.get_view("refusals") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            if one.get_view("why") is .Some(why) { out.push(why.as_str() ?? "") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The name of the first test that fails, run from the project itself.
+pub fn first_failure(p: backflow.project.Project) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Said } {
+    let out = backflow.agree.call(p.root, ["--json", "test"])?
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { fail Said { text: "${out.stdout}${out.stderr}" } }
+    let passed: u64 = 0
+    if v.get_view("choices") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let .Some(name) = c.get_view("name") else { continue }
+            let .Some(seen) = c.get_view("observation") else { continue }
+            let .Some(stop) = seen.get_view("stop") else { continue }
+            if stop.as_str() == .Some("Complete") { passed += 1 } else { return name.as_str() ?? "" }
+        }
+    }
+    if v.get_view("refusals") is .Some(list) {
+        if list.len() > 0 { fail Said { text: "Blood couldn't build every test, so there's nothing to record yet.\n\n${refused(v)}" } }
+    }
+    if v.get_view("passed") is .Some(n) { passed = n.as_u64() ?? passed }
+    if passed == 0 { fail Said { text: "There are no tests here. Record the program with: backflow run" } }
+    let all = if passed == 1 { "The one test here passes" } else { "All $passed tests pass" }
+    fail Said { text: "$all. To record one anyway: backflow test NAME", fine: true }
+}
+
+/// The one test that `name` means, by its whole name or by part of it.
+pub fn find_test(p: backflow.project.Project, name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Said } {
+    let out = backflow.agree.call(p.root, ["--json", "test", "-k", name.clone(), "--list"])?
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { fail Said { text: "${out.stdout}${out.stderr}" } }
+    let names: Vec<str> = []
+    if v.get_view("choices") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let .Some(n) = c.get_view("name") else { continue }
+            let full = n.as_str() ?? ""
+            if full == name || full.ends_with(".$name") { return full }
+            names.push(full)
+        }
+    }
+    if names.len() == 0 { fail Said { text: "No test matches \"$name\". List them with: blood test --list" } }
+    if names.len() > 1 { fail Said { text: "Several tests match \"$name\":\n  ${std.text.join(names, "\n  ")}" } }
+    names[0].clone()
+}
+
+priv fn test_goal(name: str, o: Wish) -> backflow.agree.Goal {
+    let plain: Vec<str> = ["--json", "--all-errors", "test", "-k", name.clone(), "--exact"]
+    if o.seed.len() > 0 {
+        plain.push("--seed")
+        plain.push(o.seed.clone())
+    }
+    let args = plain.clone()
+    for a in ["--engine", "native", "--show-output", "--timeout"] { args.push(a.clone()) }
+    args.push("${o.timeout}")
+    backflow.agree.Goal { args, plain, root: name.clone(), lean: false }
+}
+
+/// Reads how the test ran. Settling its probes ends with running it, so there's nothing more to run.
+priv fn record_test(a: backflow.agree.Agreed, name: str, o: Wish, mut t: backflow.record.Tape) -> str fails { Said } {
+    let .Some(v) = (try std.json.Value.parse(a.last.stdout.trim())).ok() else { fail Said { text: "${a.last.stdout}${a.last.stderr}" } }
+    if too_loud(refused(v)) {
+        fail Said { text: "$name takes more steps than Blood can keep from a test. Record less of it with: backflow test \"$name\" --only FILE\nOr call the same code from a main, and use: backflow run" }
+    }
+    let .Some(list) = v.get_view("choices") else { fail Said { text: "Blood didn't run that test.\n${a.last.stderr}" } }
+    let .Some(c) = list.at_view(0) else { fail Said { text: "Blood didn't run that test.\n${a.last.stderr}" } }
+    let .Some(got) = c.get_view("observation") else { fail Said { text: "Blood didn't run that test.\n${a.last.stderr}" } }
+    if got.is_null() { fail Said { text: "Blood didn't run that test.\n${refused(v)}" } }
+    let detail = if got.get_view("detail") is .Some(d) { d.as_str() ?? "" } else { "" }
+    let errs = if got.get_view("stderr") is .Some(d) { d.as_str() ?? "" } else { "" }
+    let stop = if got.get_view("stop") is .Some(d) { d.as_str() ?? "" } else { "" }
+    if stop == "Timeout" {
+        fail Said { text: "$name was still running after ${o.timeout} s, and Blood keeps no output from a test it stops, so there is nothing to show.\nTo record a hang, call the same code from a main and use: backflow run" }
+    }
+    backflow.record.lines(mut t, if stop == "Complete" { errs } else { detail })
+    backflow.record.last_case(mut t, a.plan)
+    if stop == "Complete" { "ok" } else { stop }
+}
+
+priv fn run_goal(p: backflow.project.Project, entry: str) -> backflow.agree.Goal {
+    let args: Vec<str> = ["--json", "--all-errors", "build"]
+    if entry.len() > 0 { args.push(entry.clone()) }
+    for a in ["--dev", "-o"] { args.push(a.clone()) }
+    let plain = args.clone()
+    args.push(std.path.join(p.home, "program"))
+    plain.push(std.path.join(p.home, "plain"))
+    backflow.agree.Goal { args, plain, root: if entry == "" { "main" } else { entry.clone() }, lean: false }
+}
+
+/// Whether Blood gave up on a test because it printed more than it keeps, which only happens because of the probes.
+pub fn too_loud(why: str) -> bool { why.contains("native child window failed") }
+
+/// Records `o` in the project at `root`, and saves the recording as the project's last one.
+pub fn record(root: str, o: Wish) -> Took needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, backflow.agree.Broken, backflow.agree.Stuck, Said } {
+    let p = backflow.project.read(root)?
+    if p.skipped.len() > 0 && std.sys.Stdio.is_tty(2) {
+        let first: Vec<str> = []
+        for i in 0..std.num.min(p.skipped.len(), 5) { first.push(p.skipped[i].clone()) }
+        let more = if p.skipped.len() > 5 { " and ${p.skipped.len() - 5} more" } else { "" }
+        std.sys.Stdio.eprintln("Not copied, because of their size or because they hold secrets: ${std.text.join(first, ", ")}$more")
+    }
+    std.sys.Fs.make_dir_all(p.home)?
+    let name = if o.verb == "run" { o.name.clone() } else if o.name == "" { first_failure(p)? } else { find_test(p, o.name)? }
+    let goal = if o.verb == "test" { test_goal(name, o) } else { run_goal(p, name) }
+    let a = backflow.agree.settle(p, o.only, goal)?
+    let folders: Vec<str> = []
+    for k in backflow.project.packages(p) { folders.push(k.folder.clone()) }
+    let t = backflow.record.tape(o.limit, folders)
+    let status = if o.verb == "test" { record_test(a, name, o, mut t)? } else { backflow.record.run(mut t, std.path.join(p.home, "program"), o.rest, std.sys.Fs.resolve(o.cwd)?, o.timeout, o.typing)? }
+    backflow.record.relocate(mut t, a.plan, a.marks)
+    let end = backflow.record.outcome(mut t, a.plan, a.marks, status)
+    let command = if name.contains(" ") { "${o.verb} \"$name\"" } else if name.len() > 0 { "${o.verb} $name" } else { o.verb.clone() }
+    let trace = backflow.record.build(t, a.plan, move end, command, (try std.path.file_name(p.root)).ok() ?? "")
+    if backflow.report.total(trace) == 0 { fail Said { text: "Nothing was recorded. None of this project's code ran, or --only left it out." } }
+    save(p, trace)?
+    let c = coverage(a)
+    Took { trace: move trace, printed: backflow.record.printed(t), kept: c.0, statements: c.1 }
+}
+
+/// How many statements have a probe, in the functions this recording could reach.
+pub fn coverage(a: backflow.agree.Agreed) -> (u64, u64) {
+    let on: u64 = 0
+    let all: u64 = 0
+    for p in a.plan.probes {
+        if p.role != .Step || (a.within.len() > 0 && !a.within.contains(p.fun)) { continue }
+        all += 1
+        if p.look != .Dropped { on += 1 }
+    }
+    (on, all)
+}

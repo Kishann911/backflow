@@ -1,0 +1,118 @@
+/// Reads and writes JSON messages over stdin and stdout, for the editor and for coding agents.
+namespace backflow.wire
+
+/// Builds one JSON object, field by field.
+pub struct Obj { pub text: str }
+
+pub fn obj() -> Obj { Obj { text: "{" } }
+
+priv fn key(mut o: Obj, name: str) {
+    if o.text.len() > 1 { o.text.push(",") }
+    o.text.push(quote(name))
+    o.text.push(":")
+}
+
+pub fn Obj.str(mut o: Obj, name: str, value: str) {
+    key(mut o, name)
+    o.text.push(quote(value))
+}
+
+pub fn Obj.num(mut o: Obj, name: str, value: u64) {
+    key(mut o, name)
+    o.text.push("$value")
+}
+
+pub fn Obj.flag(mut o: Obj, name: str, value: bool) {
+    key(mut o, name)
+    o.text.push(if value { "true" } else { "false" })
+}
+
+/// Adds a value that is JSON already.
+pub fn Obj.json(mut o: Obj, name: str, value: str) {
+    key(mut o, name)
+    o.text.push(value)
+}
+
+pub fn Obj.done(move o: Obj) -> str {
+    let out = move o.text
+    out.push("}")
+    out
+}
+
+pub fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+pub fn quote(s: str) -> str { std.json.encode(std.json.Value.Str { value: s.clone() }) }
+
+pub fn text(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+pub fn number(v: std.json.Value, name: str) -> Option<u64> { if v.get_view(name) is .Some(x) { x.as_u64() } else { .None } }
+
+pub fn truth(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(x) { std.json.encode(x) == "true" } else { false } }
+
+/// The strings of a list, leaving out anything else.
+pub fn texts(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(name) is .Some(xs) {
+        for i in 0..xs.len() {
+            if xs.at_view(i) is .Some(x) {
+                if x.as_str() is .Some(s) { out.push(s.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// A value from a message, or `null`.
+pub fn part(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+
+pub struct Reader { pub held: std.bytes.Bytes }
+
+pub fn reader() -> Reader { Reader { held: std.bytes.Bytes.new() } }
+
+/// The next line, without its line break, or nothing at the end of the input.
+pub fn Reader.line(mut r: Reader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seen: u64 = 0
+    while true {
+        while seen < r.held.len() {
+            if r.held.byte(seen) == '\n' {
+                let end = if seen > 0 && r.held.byte(seen - 1) == '\r' { seen - 1 } else { seen }
+                let out = (try r.held.to_str_range(0, end)).ok() ?? ""
+                r.held.consume(seen + 1)
+                return .Some(out)
+            }
+            seen += 1
+        }
+        if std.sys.Stdio.read_in(mut r.held)? == 0 { return .None }
+    }
+    .None
+}
+
+/// The next message that starts with a `Content-Length` header.
+pub fn Reader.framed(mut r: Reader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let size: Option<u64> = .None
+    while true {
+        let .Some(head) = r.line()? else { return .None }
+        if head == "" {
+            if size is .Some(_) { break }
+            continue
+        }
+        let low = std.text.ascii_lower_str(head)
+        if low.starts_with("content-length:") { size = (try std.num.parse_u64(head[15..head.len()].trim())).ok() }
+    }
+    let n = size ?? 0
+    while r.held.len() < n {
+        if std.sys.Stdio.read_in(mut r.held)? == 0 { return .None }
+    }
+    let out = (try r.held.to_str_range(0, n)).ok() ?? ""
+    r.held.consume(n)
+    .Some(out)
+}
+
+test "an object is built with its text escaped" {
+    let o = obj()
+    o.str("name", "a \"b\"\n")
+    o.num("line", 4)
+    o.flag("on", true)
+    o.json("xs", list(["1", "2"]))
+    assert o.done() == "{\"name\":\"a \\\"b\\\"\\n\",\"line\":4,\"on\":true,\"xs\":[1,2]}"
+}

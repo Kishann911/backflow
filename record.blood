@@ -430,12 +430,13 @@ priv fn intern(mut pool: Vec<str>, mut seen: Map<str, u64>, text: str) -> u64 {
 }
 
 /// Runs a program and records it until it ends, or until the time is up.
-pub fn run(mut t: Tape, program: str, args: Vec<str>, cwd: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+pub fn run(mut t: Tape, program: str, args: Vec<str>, cwd: str, seconds: u64, typing: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
     let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Inherit
+    // An editor or an agent is talking on stdin, and the program mustn't take its messages.
+    options.stdin = if typing { .Inherit } else { .Null }
     options.stderr = .MergeStdout
     let child = std.sys.spawn_io(cmd, options)?
     let begun = std.sys.Clock.now()

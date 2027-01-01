@@ -98,6 +98,27 @@ pub fn read(root: str) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.
     p
 }
 
+/// Changes whenever a Blood file in the project is added, edited or removed.
+pub fn signature(root: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let todo: Vec<str> = [""]
+    while (try todo.pop()).ok() is .Some(rel) {
+        let dir = std.path.join(root, rel)
+        for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            let path = if rel == "" { entry.name.clone() } else { "$rel/${entry.name}" }
+            match entry.kind {
+                .Dir => if !entry.name.starts_with(".") && !skips(entry.name) && path.split("/").len() < 24 { todo.push(move path) },
+                .File => {
+                    if !entry.name.ends_with(".blood") { continue }
+                    if (try std.sys.Fs.stat(std.path.join(root, path))).ok() is .Some(s) { out.push("$path ${s.len} ${s.modified.ns}\n") }
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
 /// Whether a file is a manifest, which is copied but never probed.
 pub fn is_manifest(path: str) -> bool {
     path == "package.blood" || path == "workspace.blood" || path.ends_with("/package.blood") || path.ends_with("/workspace.blood")

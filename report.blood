@@ -98,6 +98,8 @@ pub struct Paint { pub on: bool }
 
 pub fn Paint.red(p: Paint, s: str) -> str { if p.on { "\x1b[31m$s\x1b[0m" } else { s.clone() } }
 
+pub fn Paint.green(p: Paint, s: str) -> str { if p.on { "\x1b[32m$s\x1b[0m" } else { s.clone() } }
+
 pub fn Paint.blue(p: Paint, s: str) -> str { if p.on { "\x1b[34m$s\x1b[0m" } else { s.clone() } }
 
 pub fn Paint.dim(p: Paint, s: str) -> str { if p.on { "\x1b[2m$s\x1b[0m" } else { s.clone() } }
@@ -115,7 +117,8 @@ priv fn pad(s: str, width: u64) -> str {
     out
 }
 
-priv fn shown(v: Var) -> str {
+/// A value as it can be shown.
+pub fn shown(v: Var) -> str {
     if v.look == "hidden" { return "(hidden: its name looks like a secret)" }
     if v.look == "opaque" { return "(can't be printed)" }
     v.text.clone()
@@ -170,10 +173,33 @@ pub fn summary(t: backflow.record.Trace, paint: Paint) -> str {
     }
     let out = "\n  $head\n\n"
     out.push(state(t, at(t, n), paint))
+    let why_ = clues(t, paint)
+    if why_ != "" { out.push("\n  Where the values on that line came from\n$why_") }
     out.push("\n  $n steps recorded${if t.trimmed > 0 { ", after dropping the first ${t.trimmed}" } else { "" }}.\n")
     if t.mixed { out.push("  ${paint.red("Parts of this program ran at the same time")}, so some calls and values may be shown in the wrong function.\n") }
     out.push("  ${paint.dim("backflow view")}        step through them, backwards or forwards\n")
     out.push("  ${paint.dim("backflow why NAME")}    see how a value came to be\n")
+    out
+}
+
+/// One place a value came from, in a few words: `count: 1 -> 0`, `passed in by close`.
+pub fn says(t: backflow.record.Trace, x: backflow.trail.Index, h: backflow.trail.Hop) -> str {
+    if h.kind == "in" { return "passed in by ${last_part(t.functions[x.calls[h.call].fun].name)}" }
+    if h.kind == "returned" { return "returned to ${last_part(t.functions[x.calls[h.call].fun].name)}" }
+    if h.was == "" { return "${h.name} = ${short(h.text, 40)}" }
+    let d = backflow.trail.diff(h.was, h.text)
+    "${if d.field == "" { h.name } else { d.field }}: ${short(d.was, 24)} -> ${short(d.now, 24)}"
+}
+
+/// Where the values on the failing line came from, or `""` when that says nothing new.
+pub fn clues(t: backflow.record.Trace, paint: Paint) -> str {
+    let out = ""
+    for c in backflow.blame.clues(t) {
+        let at = "${place(t, c.file, c.line)}"
+        let what = if c.was == "" { "made at $at" } else { "last changed at $at, from ${short(c.was, 40)} to ${short(c.value, 40)}" }
+        out.push("  ${paint.blue(c.name)} is ${short(c.value, 60)}: $what\n")
+        out.push("    ${paint.dim("step ${c.step}")}  ${source_line(t, c.file, c.line).trim()}\n")
+    }
     out
 }
 
@@ -189,16 +215,7 @@ pub fn why(t: backflow.record.Trace, x: backflow.trail.Index, name: str, hops: V
             left += 1
             continue
         }
-        let d = backflow.trail.diff(h.was, h.text)
-        let what: str = if h.kind == "in" {
-            "passed in by ${last_part(t.functions[x.calls[h.call].fun].name)}"
-        } else if h.kind == "returned" {
-            "returned to ${last_part(t.functions[x.calls[h.call].fun].name)}"
-        } else if h.was == "" {
-            "${h.name} = ${short(h.text, 40)}"
-        } else {
-            "${if d.field == "" { h.name } else { d.field }}: ${short(d.was, 24)} -> ${short(d.now, 24)}"
-        }
+        let what = says(t, x, h)
         rows.push((if h.step == 0 { "earlier" } else { "step ${h.step}" }, place(t, h.file, h.line), what, h.kind == "set"))
     }
     let widths: [u64; 3] = [0, 0, 0]

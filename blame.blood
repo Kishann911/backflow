@@ -1,0 +1,109 @@
+/// Looks at where a program stopped and says where the values on that line came from, without being asked.
+namespace backflow.blame
+
+const NONE: u64 = 0xFFFF_FFFF
+
+/// One value on the line where the program stopped, and the last place that changed it.
+pub struct Clue {
+    /// As the line spells it: `day.count`.
+    pub name: str
+    pub value: str
+    /// What it was before that change, or `""` when it was made there.
+    pub was: str
+    pub step: u64
+    pub call: u64
+    pub file: u64
+    pub line: u64
+}
+
+/// The names on a line that could be variables, with the fields read from them: `day.total / day.count`.
+pub fn names(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let quoted = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' { quoted = !quoted }
+        // A name inside a string counts only where the string puts a value in: "$n" or "${n}".
+        let used = !quoted || (i > 0 && (line.byte(i - 1) == '$' || (line.byte(i - 1) == '{' && i > 1 && line.byte(i - 2) == '$')))
+        if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' && !quoted { break }
+        if !backflow.lex.is_word(b) || backflow.lex.is_digit(b) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < line.len() && backflow.lex.is_word(line.byte(i)) { i += 1 }
+        while i + 1 < line.len() && line.byte(i) == '.' && backflow.lex.is_word(line.byte(i + 1)) {
+            let k = i + 1
+            while k < line.len() && backflow.lex.is_word(line.byte(k)) { k += 1 }
+            // A method isn't a field.
+            if k < line.len() && line.byte(k) == '(' { break }
+            i = k
+        }
+        let after_dot = from > 0 && line.byte(from - 1) == '.'
+        let name: str = line[from..i].clone()
+        if used && !after_dot && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+/// The last change to `path` inside the variable it starts with, among the places its value came from.
+pub fn origin(hops: Vec<backflow.trail.Hop>, path: str) -> u64 {
+    let best = NONE
+    for i in 0..hops.len() {
+        if hops[i].kind != "set" { continue }
+        best = i
+        if path == "" || hops[i].was == "" { return i }
+        let was = backflow.value.inside(hops[i].was, path)
+        let now = backflow.value.inside(hops[i].text, path)
+        if was is .Some(a) {
+            if now is .Some(b) {
+                if a == b { continue }
+            }
+        }
+        return i
+    }
+    best
+}
+
+/// At most three clues about the last step, the ones from furthest away first.
+pub fn clues(t: backflow.record.Trace) -> Vec<Clue> {
+    let out: Vec<Clue> = []
+    if t.outcome.kind == "ok" { return out }
+    let end = backflow.report.at(t, NONE)
+    if end.frames.len() == 0 { return out }
+    let top = end.frames.len() - 1
+    let line = backflow.report.source_line(t, end.frames[top].file, end.frames[top].line)
+    for full in names(line) {
+        let h = backflow.value.head(full)
+        for v in end.frames[top].vars {
+            if v.name != h.0 || v.look != "" { continue }
+            let path: str = h.1.clone()
+            let value = backflow.value.inside(v.text, path) ?? ""
+            // `xs.len` and the like aren't in the printed value, so the whole of it is what there is to show.
+            if value == "" {
+                path = ""
+                value = v.text.clone()
+            }
+            let hops = backflow.trail.why(t, v.name, NONE)
+            let i = origin(hops, path)
+            if i == NONE { continue }
+            let was = if hops[i].was == "" { "" } else { backflow.value.inside(hops[i].was, path) ?? "" }
+            // Made on the line just above, in plain sight.
+            if hops[i].file == end.frames[top].file && hops[i].line <= end.frames[top].line && hops[i].line + 2 > end.frames[top].line && was == "" { continue }
+            out.push(Clue { name: if path == "" { v.name.clone() } else { full.clone() }, value, was, step: hops[i].step, call: hops[i].call, file: hops[i].file, line: hops[i].line })
+        }
+    }
+    // A value that changed says more than one that was only made, and an earlier change is harder to see.
+    out.sort_by { a, b => if (a.was == "") != (b.was == "") { (a.was == "").cmp(b.was == "") } else { a.step.cmp(b.step) } }
+    out.truncate(3)
+    out
+}
+
+test "names keep their fields and leave out methods" {
+    let n = names("    let each = average(day.total / day.count) + xs.len() // note")
+    assert n.contains("day.total") && n.contains("day.count") && n.contains("xs")
+    assert !n.contains("note") && !n.contains("len")
+    assert names("assert \"$${n.total} left\" == m").contains("n.total")
+    assert !names("say(\"hello there\")").contains("hello")
+}

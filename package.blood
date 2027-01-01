@@ -1,6 +1,6 @@
 Package {
     name: "backflow"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "backflow.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
 }

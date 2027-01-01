@@ -1,0 +1,65 @@
+/// Lines that run and lines that don't, in every shape that coverage has to get right.
+namespace cover
+
+/// A busy loop: a probe that spoke each time round would print four million lines.
+fn busy(n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n {
+        let x = i % 7
+        if x == 9 {
+            sum += 1000 // never
+        }
+        sum += x
+    }
+    sum
+}
+
+fn pick(n: i64) -> str {
+    match n {
+        0 => "none".clone(),
+        1 => "one".clone(), // never
+        _ => {
+            let s = "many"
+            s.clone()
+        },
+    }
+}
+
+fn early(xs: [u64]) -> u64 {
+    for x in xs {
+        if x > 2 { return x }
+    }
+    0 // never
+}
+
+fn each(xs: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    xs.view_of().for_each { x =>
+        let twice = x * 2
+        total += twice
+    }
+    total
+}
+
+fn unused() -> u64 {
+    let a: u64 = 1 // never
+    a + 1 // never
+}
+
+pub fn main() {
+    let _ = unused() // never
+}
+
+/// The same sum, without a loop.
+fn sum_of(n: u64) -> u64 { n / 7 * 21 + (n % 7) * (n % 7 - 1) / 2 }
+
+test "it covers busy" { assert busy(2_000_000) == sum_of(2_000_000) }
+
+test "it covers pick" {
+    assert pick(0) == "none"
+    assert pick(5) == "many"
+}
+
+test "it covers early" { assert early([1, 2, 3]) == 3 }
+
+test "it covers each" { assert each([1, 2]) == 6 }

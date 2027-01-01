@@ -1,0 +1,126 @@
+/// Checks and tests the project each time a file is saved. When a test fails, it's recorded and explained right away.
+namespace backflow.dev
+
+pub struct Round {
+    /// What to show.
+    pub text: str
+    pub good: bool
+    /// Blood files in the project.
+    pub files: u64
+}
+
+priv fn indent(text: str, by: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for l in text.lines() {
+        n += 1
+        if n > most { continue }
+        out.push("$by$l\n")
+    }
+    if n > most { out.push("$by... ${n - most} more lines\n") }
+    out
+}
+
+/// The compiler's own words, for the first few things it refused.
+priv fn broken(all: Vec<backflow.agree.Refusal>, paint: backflow.report.Paint) -> str {
+    let out = "  ${paint.red(if all.len() == 1 { "1 error" } else { "${all.len()} errors" })}\n"
+    for i in 0..std.num.min(all.len(), 3) { out.push("\n${indent(all[i].text, "  ", 14)}") }
+    if all.len() > 3 { out.push("\n  ${paint.dim("and ${all.len() - 3} more")}\n") }
+    out
+}
+
+/// What a test run said, shortly: how many passed, which failed, and why the first one did.
+priv fn tested(root: str, v: std.json.Value, paint: backflow.report.Paint, verb: Vec<str>) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let passed: u64 = 0
+    let failed: Vec<str> = []
+    if v.get_view("choices") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let .Some(seen) = c.get_view("observation") else { continue }
+            if seen.is_null() { continue }
+            if backflow.wire.text(seen, "stop") == "Complete" { passed += 1 } else { failed.push(backflow.wire.text(c, "name")) }
+        }
+    }
+    if backflow.wire.number(v, "passed") is .Some(n) { passed = n }
+    if failed.len() == 0 {
+        if passed == 0 { return ("  ${paint.green("It compiles")}, and there ${if verb.len() > 0 { "is no test called ${verb[0]}" } else { "are no tests" }}.\n", verb.len() == 0) }
+        return ("  ${paint.green(if passed == 1 { "1 test passes" } else { "All $passed tests pass" })}\n", true)
+    }
+    let out = "  ${paint.red("${failed.len()} of ${passed + failed.len()} tests ${if failed.len() == 1 { "fails" } else { "fail" }}")}\n\n"
+    let took: Option<backflow.session.Took> = try backflow.session.record(root, backflow.session.wish("test", failed[0]))
+    match took {
+        .Some(x) => {
+            let o = x.trace.outcome
+            out.push("  ${paint.bold(failed[0])}\n")
+            out.push("    ${paint.red(o.title)}${if o.line > 0 { " at ${o.path}:${o.line}" } else { "" }}\n")
+            let end = backflow.report.at(x.trace, backflow.lex.NONE)
+            if end.frames.len() > 0 {
+                let f = end.frames[end.frames.len() - 1]
+                out.push("      ${backflow.report.source_line(x.trace, f.file, f.line).trim()}\n")
+            }
+            let why = backflow.report.clues(x.trace, paint)
+            if why != "" { out.push("\n${indent(why, "  ", 20)}") }
+        },
+        .None => out.push("  ${paint.bold(failed[0])}\n    It couldn't be recorded. For the reason: backflow test \"${failed[0]}\"\n"),
+    }
+    if failed.len() > 1 {
+        out.push("\n  Also failing\n")
+        for i in 1..std.num.min(failed.len(), 9) { out.push("    ${failed[i]}\n") }
+        if failed.len() > 9 { out.push("    ${paint.dim("and ${failed.len() - 9} more")}\n") }
+    }
+    out.push("\n  ${paint.dim("backflow view")}    step through it, backwards or forwards\n")
+    (out, false)
+}
+
+/// Checks the whole project, then runs the tests whose names contain `names`, or all of them.
+pub fn round(root: str, names: Vec<str>, paint: backflow.report.Paint) -> Round needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = backflow.project.signature(root).lines().len()
+    let checked = backflow.agree.call(root, ["--json", "--all-errors", "check"])?
+    let all = backflow.agree.refusals(checked.stdout)
+    if checked.status is .Code(0) {} else {
+        if all.len() == 0 { return Round { text: indent("${checked.stdout}${checked.stderr}", "  ", 30), good: false, files } }
+        return Round { text: broken(all, paint), good: false, files }
+    }
+    let args: Vec<str> = ["--json", "--all-errors", "test"]
+    for n in names {
+        args.push("-k")
+        args.push(n.clone())
+    }
+    let out = backflow.agree.call(root, args)?
+    let .Some(v) = (try std.json.Value.parse(out.stdout.trim())).ok() else { return Round { text: indent("${out.stdout}${out.stderr}", "  ", 30), good: false, files } }
+    let refused = backflow.agree.refusals(out.stdout)
+    if refused.len() > 0 && (backflow.wire.number(v, "picked") ?? 0) > 0 { return Round { text: broken(refused, paint), good: false, files } }
+    let t = tested(root, v, paint, names)
+    Round { text: t.0.clone(), good: t.1, files }
+}
+
+priv fn seconds(ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10} s" }
+
+/// Runs a round, then another each time something is saved, until it's interrupted.
+pub fn watch(root: str, names: Vec<str>, once: bool, paint: backflow.report.Paint) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let title = (try std.path.file_name(root)).ok() ?? root
+    while true {
+        let before = backflow.project.signature(root)
+        let begun = std.sys.Clock.now()
+        if paint.on && !once { std.sys.Stdio.write_out("\x1b[2J\x1b[H\n  ${paint.dim("Checking $title")}\n")? }
+        let r = round(root, names, paint)?
+        let took = std.sys.Clock.now() - begun
+        let clear: str = if paint.on && !once { "\x1b[2J\x1b[H" } else { "" }
+        std.sys.Stdio.write_out("$clear\n${r.text}\n")?
+        if once { return r.good }
+        std.sys.Stdio.write_out("  ${paint.dim("${seconds(took)}. Watching ${r.files} files in $title. Ctrl-C to stop.")}\n")?
+        // A save may come in several writes, so it has to hold still for a moment.
+        let now = before.clone()
+        while now == before {
+            std.time.sleep(std.time.millis(250))
+            now = backflow.project.signature(root)
+        }
+        while true {
+            std.time.sleep(std.time.millis(80))
+            let later = backflow.project.signature(root)
+            if later == now { break }
+            now = move later
+        }
+    }
+    true
+}

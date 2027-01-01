@@ -1,0 +1,190 @@
+/// Serves the recordings to coding agents over the Model Context Protocol, on stdin and stdout.
+///
+/// Clients up to 2025 open with `initialize`. Since 2026-07-28 there is no opening, and every request says which version
+/// it speaks. Both get the same tools.
+namespace backflow.mcp
+
+const NEW: str = "2026-07-28"
+
+const OLD: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+const ABOUT: str = "Backflow records a Blood test or program and answers questions about what it really did. When a Blood test fails or a program crashes or gives a wrong answer, call record_test or record_program first: the result says where it stopped, the values there, and which earlier line last changed them. Then ask why about any value to get every line that changed it, across calls. Prefer this to adding dbg calls or guessing from the source."
+
+const TOOLS: str = r##"[
+{"name":"record_test","title":"Record a test","description":"Runs one Blood test and records every step. Without a name it finds and records the first failing test. Returns how it ended, the code and values there, the calls that led there, and where the values on the failing line were last changed.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"The folder with package.blood, or any folder in it. Defaults to the server's folder."},"test":{"type":"string","description":"The test's name, or a part of it that fits only one test. Leave out for the first failing test."}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"record_program","title":"Record a program","description":"Builds and runs a Blood program from its main and records every step, whether it crashes, hangs or only gives a wrong answer. The program really runs, with its usual effects. Returns how it ended, what it printed, and the values at the end.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"The folder with package.blood, or any folder in it. Defaults to the server's folder."},"entry":{"type":"string","description":"The function to start from, such as app.main. Defaults to the package's entry."},"args":{"type":"array","items":{"type":"string"},"description":"The program's arguments."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Stop it after this long. Defaults to 30."}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
+{"name":"why","title":"Where a value came from","description":"For a variable in the last recording, lists every line that set or changed it, newest first, followed through calls and returns. A path such as day.count follows one field.","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"name":{"type":"string","description":"A variable, or a path into one: day, day.count, xs[2]."},"step":{"type":"integer","minimum":1,"description":"Look back from this step instead of from the end."}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"show_step","title":"The program at a step","description":"The code, the values and the calls at one step of the last recording. Steps count from 1, and the results of the other tools name them.","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"step":{"type":"integer","minimum":1,"description":"Leave out for the end."}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
+]"##
+
+priv fn send(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv fn message(id: str, name: str, body: str) -> str {
+    let o = backflow.wire.obj()
+    o.str("jsonrpc", "2.0")
+    o.json("id", id)
+    o.json(name, body)
+    o.done()
+}
+
+priv fn fault(id: str, code: i64, why: str, data: str) -> str {
+    let e = backflow.wire.obj()
+    e.json("code", "$code")
+    e.str("message", why)
+    if data != "" { e.json("data", data) }
+    message(id, "error", e.done())
+}
+
+priv fn who() -> str { "{\"name\":\"backflow\",\"title\":\"Backflow\",\"version\":\"${backflow.VERSION}\"}" }
+
+/// A result, with the fields that only the newer protocol has.
+priv fn result(move o: backflow.wire.Obj, modern: bool, lasts: bool) -> str {
+    if modern {
+        o.str("resultType", "complete")
+        if lasts {
+            o.num("ttlMs", 3_600_000)
+            o.str("cacheScope", "public")
+        }
+        o.json("_meta", "{\"io.modelcontextprotocol/serverInfo\":${who()}}")
+    }
+    o.done()
+}
+
+/// The whole story of a recording in one answer, so that most questions never need a second call.
+priv fn story(t: backflow.record.Trace, printed: str) -> str {
+    let plain = backflow.report.Paint { on: false }
+    let o = t.outcome
+    let end = backflow.report.at(t, backflow.lex.NONE)
+    let out = if o.kind == "ok" { "Finished without a failure." } else { "${o.title}${if o.line > 0 { " at ${o.path}:${o.line}" } else { "" }}" }
+    out.push("\n\n${backflow.report.state(t, end, plain)}")
+    let why = backflow.report.clues(t, plain)
+    if why != "" { out.push("\n  Where the values on that line came from\n$why") }
+    if printed.trim() != "" {
+        let from = if printed.len() > 4000 { printed.floor_char_boundary(printed.len() - 4000) } else { 0 }
+        out.push("\n  What the program printed${if from > 0 { ", at the end" } else { "" }}\n${printed[from..printed.len()]}")
+    }
+    if t.trimmed > 0 { out.push("\n  Only the last ${backflow.report.total(t)} steps were kept.\n") }
+    if t.mixed { out.push("\n  Parts of this program ran at the same time, so some values may be shown in the wrong function.\n") }
+    out.push("\n  Recorded as: ${t.command}. Ask why for any value's history, or show_step for another moment.\n")
+    out
+}
+
+/// What a tool says, and whether it worked.
+priv fn use_tool(name: str, a: std.json.Value) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let given = backflow.wire.text(a, "project")
+    let from: str = if given == "" { "." } else { given }
+    let plain = backflow.report.Paint { on: false }
+    try {
+        match name {
+            "record_test" => {
+                let took = backflow.session.record(backflow.project.root(from)?, backflow.session.wish("test", backflow.wire.text(a, "test")))?
+                (story(took.trace, ""), true)
+            },
+            "record_program" => {
+                let w = backflow.session.wish("run", backflow.wire.text(a, "entry"))
+                let root = backflow.project.root(from)?
+                w.rest = backflow.wire.texts(a, "args")
+                w.cwd = root.clone()
+                w.timeout = std.num.max(backflow.wire.number(a, "timeout_seconds") ?? w.timeout, 1)
+                let took = backflow.session.record(root, w)?
+                (story(took.trace, took.printed), true)
+            },
+            "why" => {
+                let variable = backflow.wire.text(a, "name")
+                if variable == "" { return ("Name a variable, such as day or day.count.", false) }
+                let root = backflow.project.root(from)?
+                let w = backflow.dap.walk(root, backflow.session.last(from)?)
+                if backflow.wire.number(a, "step") is .Some(n) { w.go(n) }
+                let hops = w.why(variable)
+                (backflow.report.why(w.trace, w.index, variable, hops, plain), hops.len() > 0)
+            },
+            "show_step" => {
+                let root = backflow.project.root(from)?
+                let w = backflow.dap.walk(root, backflow.session.last(from)?)
+                if backflow.wire.number(a, "step") is .Some(n) { w.go(n) }
+                (backflow.report.state(w.trace, w.state, plain), true)
+            },
+            _ => ("", false),
+        }
+    } catch {
+        backflow.session.Said { text, .. } => (text, false),
+        backflow.project.NoProject { from } => ("There's no package.blood in $from or above it. Pass project.", false),
+        backflow.agree.Broken { report } => ("The project doesn't compile yet, so there's nothing to record.\n\n$report", false),
+        backflow.agree.Stuck { report } => ("Backflow couldn't add its probes to this project. That's a bug in Backflow.\n\n$report", false),
+        std.sys.IoError { path, kind } => ("$path: ${std.text.show(kind)}", false),
+    }
+}
+
+priv fn known(tool: str) -> bool {
+    for name in ["record_test", "record_program", "why", "show_step"] {
+        if name == tool { return true }
+    }
+    false
+}
+
+/// Answers one message, or returns nothing when it doesn't want an answer.
+pub fn answer(text: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let .Some(m) = (try std.json.Value.parse(text)).ok() else { return .Some(fault("null", -32700, "That wasn't JSON", "")) }
+    let .Some(raw) = m.get_view("id") else { return .None }
+    let id = std.json.encode(raw)
+    let method = backflow.wire.text(m, "method")
+    let params = backflow.wire.part(m, "params")
+    let meta = backflow.wire.part(params, "_meta")
+    let version = backflow.wire.text(meta, "io.modelcontextprotocol/protocolVersion")
+    let modern = version != ""
+    if modern && version != NEW {
+        let d = backflow.wire.obj()
+        d.json("supported", "[\"$NEW\"]")
+        d.str("requested", version)
+        return .Some(fault(id, -32022, "Unsupported protocol version", d.done()))
+    }
+    if (modern || method == "server/discover") && (!modern || meta.get_view("io.modelcontextprotocol/clientCapabilities") is .None) {
+        return .Some(fault(id, -32602, "The request's _meta needs a protocolVersion and clientCapabilities", ""))
+    }
+    let o = backflow.wire.obj()
+    match method {
+        "initialize" => {
+            let asked = backflow.wire.text(params, "protocolVersion")
+            let same = false
+            for v in OLD {
+                if v == asked { same = true }
+            }
+            o.str("protocolVersion", if same { asked } else { OLD[0] })
+            o.json("capabilities", "{\"tools\":{}}")
+            o.json("serverInfo", who())
+            o.str("instructions", ABOUT)
+            .Some(message(id, "result", o.done()))
+        },
+        "server/discover" => {
+            o.json("supportedVersions", "[\"$NEW\"]")
+            o.json("capabilities", "{\"tools\":{}}")
+            o.str("instructions", ABOUT)
+            .Some(message(id, "result", result(move o, true, true)))
+        },
+        "ping" => .Some(message(id, "result", "{}")),
+        "tools/list" => {
+            o.json("tools", TOOLS.replace("\n", ""))
+            .Some(message(id, "result", result(move o, modern, true)))
+        },
+        "tools/call" => {
+            let tool = backflow.wire.text(params, "name")
+            if !known(tool) { return .Some(fault(id, -32602, "Unknown tool: $tool", "")) }
+            let said = use_tool(tool, backflow.wire.part(params, "arguments"))
+            let c = backflow.wire.obj()
+            c.str("type", "text")
+            c.str("text", said.0)
+            o.json("content", backflow.wire.list([c.done()]))
+            o.flag("isError", !said.1)
+            .Some(message(id, "result", result(move o, modern, false)))
+        },
+        _ => .Some(fault(id, -32601, "There's no method $method", "")),
+    }
+}
+
+pub fn serve() needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = backflow.wire.reader()
+    while r.line()? is .Some(text) {
+        if text.trim() == "" { continue }
+        if answer(text) is .Some(a) { send(a)? }
+    }
+}
