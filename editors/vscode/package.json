@@ -1,0 +1,89 @@
+{
+  "name": "backflow",
+  "displayName": "Backflow for Blood",
+  "description": "Debug Blood backwards. Step back from a failure, run in reverse to the line that changed a value, and see which lines your tests run.",
+  "version": "0.2.0",
+  "publisher": "kishann911",
+  "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": { "color": "#14110f", "theme": "dark" },
+  "repository": { "type": "git", "url": "https://github.com/Kishann911/backflow.git", "directory": "editors/vscode" },
+  "homepage": "https://backflow-blood.vercel.app",
+  "bugs": { "url": "https://github.com/Kishann911/backflow/issues" },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Debuggers", "Testing", "Programming Languages"],
+  "keywords": ["blood", "debugger", "time travel", "reverse debugging", "coverage"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:blood", "onDebugResolve:backflow"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false, "description": "Backflow runs the project's code." }, "virtualWorkspaces": false },
+  "contributes": {
+    "languages": [{ "id": "blood", "aliases": ["Blood", "blood"], "extensions": [".blood"] }],
+    "breakpoints": [{ "language": "blood" }],
+    "debuggers": [
+      {
+        "type": "backflow",
+        "label": "Backflow",
+        "languages": ["blood"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "mode": {
+                "enum": ["test", "run", "last"],
+                "enumDescriptions": ["Record a test", "Record the program", "Open the last recording without running anything"],
+                "description": "What to record.",
+                "default": "test"
+              },
+              "test": { "type": "string", "description": "The test's name, or a part of it that fits only one test. Leave it out for the first test that fails." },
+              "entry": { "type": "string", "description": "The function the program starts from. Leave it out for the package's own entry." },
+              "args": { "type": "array", "items": { "type": "string" }, "description": "The program's arguments.", "default": [] },
+              "cwd": { "type": "string", "description": "A folder in the Blood project.", "default": "${workspaceFolder}" },
+              "stopAt": { "enum": ["end", "start"], "description": "Where to begin: at the end, where a failure is, or at the start.", "default": "end" },
+              "seed": { "type": "string", "description": "The seed for a test that takes one." },
+              "timeout": { "type": "number", "description": "Stop recording after this many seconds.", "default": 30 },
+              "limit": { "type": "number", "description": "How many events to keep.", "default": 200000 }
+            }
+          }
+        },
+        "initialConfigurations": [
+          { "type": "backflow", "request": "launch", "name": "Rewind the failing test", "mode": "test", "cwd": "${workspaceFolder}" },
+          { "type": "backflow", "request": "launch", "name": "Rewind the program", "mode": "run", "cwd": "${workspaceFolder}" }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Backflow: rewind a test",
+            "description": "Record one test, and stop where it ends",
+            "body": { "type": "backflow", "request": "launch", "name": "Rewind ${1:a test}", "mode": "test", "test": "${1:a test}", "cwd": "^\"\\${workspaceFolder}\"" }
+          }
+        ]
+      }
+    ],
+    "commands": [
+      { "command": "backflow.failing", "title": "Rewind the Failing Test", "category": "Backflow", "icon": "$(debug-reverse-continue)" },
+      { "command": "backflow.program", "title": "Rewind the Program", "category": "Backflow" },
+      { "command": "backflow.last", "title": "Open the Last Recording", "category": "Backflow" },
+      { "command": "backflow.test", "title": "Rewind This Test", "category": "Backflow" },
+      { "command": "backflow.why", "title": "Where Did This Value Come From?", "category": "Backflow" },
+      { "command": "backflow.goto", "title": "Go to Step", "category": "Backflow" },
+      { "command": "backflow.cover", "title": "Show Which Lines the Tests Run", "category": "Backflow" },
+      { "command": "backflow.uncover", "title": "Hide Coverage", "category": "Backflow" },
+      { "command": "backflow.dev", "title": "Check and Test on Every Save", "category": "Backflow" }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "backflow.test", "when": "false" },
+        { "command": "backflow.why", "when": "inDebugMode && debugType == backflow" },
+        { "command": "backflow.goto", "when": "inDebugMode && debugType == backflow" }
+      ],
+      "debug/variables/context": [{ "command": "backflow.why", "when": "debugType == backflow", "group": "1_backflow" }],
+      "editor/context": [{ "command": "backflow.why", "when": "inDebugMode && debugType == backflow && resourceLangId == blood", "group": "debug@0" }],
+      "editor/title/run": [{ "command": "backflow.failing", "when": "resourceLangId == blood", "group": "navigation@9" }]
+    },
+    "configuration": {
+      "title": "Backflow",
+      "properties": {
+        "backflow.path": { "type": "string", "default": "", "scope": "machine-overridable", "description": "Where the backflow program is. Empty means it's found by itself." },
+        "backflow.codeLens": { "type": "boolean", "default": true, "description": "Show Rewind above each test." }
+      }
+    }
+  }
+}
