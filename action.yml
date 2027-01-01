@@ -1,0 +1,59 @@
+name: Backflow for Blood
+description: Runs your Blood tests. When one fails, it shows which line changed the value that broke it, and keeps a recording you can step through.
+author: Kishan Ojha
+branding:
+  icon: rewind
+  color: red
+inputs:
+  directory:
+    description: The folder with package.blood in it.
+    default: .
+  coverage:
+    description: Set to true to measure which lines the tests run, and write coverage.lcov.
+    default: "false"
+  min-coverage:
+    description: Fail when the tests run less than this percentage of the lines. Turns coverage on.
+    default: ""
+  version:
+    description: The Backflow release to use, such as v0.2.0. Leave it out for the latest.
+    default: ""
+outputs:
+  recording:
+    description: The page with the recorded failure, if there was one.
+    value: ${{ steps.test.outputs.recording }}
+  lcov:
+    description: The coverage file, if coverage was measured.
+    value: ${{ steps.test.outputs.lcov }}
+runs:
+  using: composite
+  steps:
+    - name: Install what's missing
+      shell: bash
+      env:
+        BACKFLOW_VERSION: ${{ inputs.version }}
+      run: |
+        if ! command -v blood >/dev/null 2>&1; then
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+        fi
+        if ! command -v backflow >/dev/null 2>&1; then
+          BACKFLOW_DIR="$RUNNER_TEMP/backflow-bin" sh "$GITHUB_ACTION_PATH/install.sh"
+          echo "$RUNNER_TEMP/backflow-bin" >> "$GITHUB_PATH"
+        fi
+    - name: Test
+      id: test
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.directory }}
+        COVERAGE: ${{ inputs.coverage }}
+        MIN_COVERAGE: ${{ inputs.min-coverage }}
+      run: sh "$GITHUB_ACTION_PATH/tools/action.sh"
+    - name: Keep the recording
+      if: always() && steps.test.outputs.recording != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: backflow-recording-${{ github.job }}-${{ strategy.job-index }}
+        path: ${{ steps.test.outputs.recording }}
+        if-no-files-found: ignore

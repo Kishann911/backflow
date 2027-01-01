@@ -1,0 +1,75 @@
+name: release
+# To release: set the version in main.blood, package.blood and editors/vscode/package.json, describe it in CHANGELOG.md, then
+#   git tag v0.2.0 && git push origin v0.2.0
+# The release appears only when every program has been built and has passed its checks.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-15, name: macos-arm64 }
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq clang; }
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: blood build --release -o "$RUNNER_TEMP/backflow"
+      - name: Its version is the tag's
+        run: test "v$("$RUNNER_TEMP/backflow" version | cut -d ' ' -f 2)" = "$GITHUB_REF_NAME"
+      - name: Check that it works
+        run: sh tests/e2e.sh "$RUNNER_TEMP/backflow"
+      - name: Pack
+        run: |
+          mkdir "$RUNNER_TEMP/out" && cd "$RUNNER_TEMP/out"
+          tar -czf "backflow-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP" backflow
+          shasum -a 256 "backflow-${{ matrix.name }}.tar.gz" > "backflow-${{ matrix.name }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+  editor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack the VS Code extension
+        working-directory: editors/vscode
+        run: npx --yes @vscode/vsce@3 package --no-dependencies -o "$RUNNER_TEMP/backflow.vsix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: editor
+          path: ${{ runner.temp }}/backflow.vsix
+          if-no-files-found: error
+  publish:
+    needs: [build, editor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = index($0, "## " v ",") == 1; next} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "Backflow ${GITHUB_REF_NAME#v}" --notes-file notes.md
